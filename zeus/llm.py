@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 
 # Which Claude model the CLI should use. These are Claude Code model aliases
 # ("sonnet", "opus", "haiku") or a full model id. Sonnet is the default: it has
@@ -39,6 +40,69 @@ _JSON_INSTRUCTION = (
     "\n\nIMPORTANT: Respond with a single valid JSON object and nothing else. "
     "No prose, no markdown, no code fences — just the JSON."
 )
+
+# --- Usage accounting -------------------------------------------------------
+# Every call's token/cost numbers, from the CLI's JSON envelope. The fan-out in
+# orchestrator.py runs lanes in threads, so appends are guarded by a lock
+# (list.append is already atomic under the GIL, but the lock makes the intent
+# explicit). reset_usage() at the start of a run, usage_summary()/format_usage()
+# at the end. cache_read_input_tokens are billed ~10% of fresh input, so they
+# are the number that shows prompt caching actually paying off.
+_USAGE_LOG: list[dict] = []
+_USAGE_LOCK = threading.Lock()
+
+_TOKEN_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+def reset_usage() -> None:
+    """Forget all recorded usage. Call once at the start of a run."""
+    with _USAGE_LOCK:
+        _USAGE_LOG.clear()
+
+
+def _record_usage(envelope: dict, model: str) -> None:
+    """Pull the usage block out of one CLI envelope and remember it."""
+    usage = envelope.get("usage") or {}
+    entry = {field: int(usage.get(field, 0) or 0) for field in _TOKEN_FIELDS}
+    entry["model"] = model
+    entry["cost_usd"] = float(envelope.get("total_cost_usd") or 0.0)
+    with _USAGE_LOCK:
+        _USAGE_LOG.append(entry)
+
+
+def usage_summary() -> dict:
+    """Totals across every recorded call: token fields, cost, and call count."""
+    with _USAGE_LOCK:
+        entries = list(_USAGE_LOG)
+    totals = {field: sum(e[field] for e in entries) for field in _TOKEN_FIELDS}
+    totals["cost_usd"] = sum(e["cost_usd"] for e in entries)
+    totals["calls"] = len(entries)
+    return totals
+
+
+def format_usage() -> str:
+    """A short, human-readable usage report for the end of a run."""
+    t = usage_summary()
+    if t["calls"] == 0:
+        return "No model calls recorded."
+    billable_in = t["input_tokens"] + t["cache_creation_input_tokens"]
+    return "\n".join(
+        [
+            "=== token usage ===",
+            f"  calls:            {t['calls']}",
+            f"  input (fresh):    {t['input_tokens']:,}",
+            f"  cache writes:     {t['cache_creation_input_tokens']:,}",
+            f"  cache reads:      {t['cache_read_input_tokens']:,}  (billed ~10% of fresh)",
+            f"  output:           {t['output_tokens']:,}",
+            f"  billable input:   {billable_in:,}  (fresh + cache writes)",
+            f"  list-price cost:  ${t['cost_usd']:.4f}  (same calls on the metered API)",
+        ]
+    )
 
 
 def complete(system: str, user: str, json_mode: bool = True) -> str:
@@ -118,6 +182,7 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
             f"The model reported an error: {envelope.get('result') or envelope}"
         )
 
+    _record_usage(envelope, MODEL)
     return envelope.get("result") or ""
 
 

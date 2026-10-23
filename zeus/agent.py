@@ -280,14 +280,23 @@ def find_bugs_with_context(codebase: str, context: str) -> list[Finding]:
 # showed it wasn't doing anything: precision held at 100% and later rounds
 # kept surfacing new, real, evidence-backed findings with the sentence gone.
 # The base evidence discipline a few paragraphs up is already enough.
+# Ordering note: the "already found" block goes AFTER the codebase, not before
+# it. This is deliberate, for two reasons that point the same way. (1) Prompt
+# caching: the codebase is the big, unchanging payload; keeping everything up to
+# and including it byte-identical across rounds lets the model backend serve it
+# from cache (a cheap cache read) instead of re-ingesting it every round — only
+# the short, growing exclusion list at the very end changes. (2) Adherence: a
+# "do not repeat these" instruction sits closest to generation when it is last,
+# which is where long-context models follow it most reliably. Keep the
+# "# Codebase\n{codebase}" prefix identical to the template above.
 EXCLUSION_USER_PROMPT_TEMPLATE = CONTEXT_AWARE_USER_PROMPT_TEMPLATE.replace(
     "# Codebase\n{codebase}",
+    "# Codebase\n{codebase}\n\n"
     "# Already found - do not repeat these\n"
     "Earlier passes over this same codebase already reported the findings below. \
 Do not report any of them again, even rephrased or with a different title. Look \
 at contracts, functions, and guarantees not yet covered by this list.\n\n"
-    "{already_found}\n\n"
-    "# Codebase\n{codebase}",
+    "{already_found}",
 )
 
 

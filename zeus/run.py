@@ -154,6 +154,9 @@ def main() -> None:
         sys.argv[1:]
     )
 
+    # Start token accounting fresh, so the summary at the end covers only this run.
+    llm.reset_usage()
+
     print(f"Loading codebase from: {target}")
     codebase = load_codebase(str(target))
 
@@ -228,6 +231,10 @@ def main() -> None:
     if save:
         path = _save_run(findings, target, len(codebase), agent)
         print(f"\nSaved {len(findings)} finding(s) to {path}")
+
+    # Always close with what this run actually cost, in tokens.
+    print()
+    print(llm.format_usage())
 
 
 if __name__ == "__main__":

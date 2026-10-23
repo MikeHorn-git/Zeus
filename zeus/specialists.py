@@ -553,13 +553,19 @@ _PROMPTS: dict[str, tuple[str, str]] = {
 # exclusion template per specialist, built by the same string replace, so a
 # specialist's loop reasons over the SAME prompt as its single pass except
 # for this one substitution.
+# Ordering note: the "already found" block trails the codebase, same as
+# agent.EXCLUSION_USER_PROMPT_TEMPLATE — keeping everything up to and including
+# the codebase byte-identical across a lane's rounds lets the backend serve the
+# big codebase payload from cache instead of re-ingesting it each round, and
+# puts the "don't repeat" instruction closest to generation. See that template
+# for the full rationale.
 _ALREADY_FOUND_TAIL = (
+    "# Codebase\n{codebase}\n\n"
     "# Already found - do not repeat these\n"
     "Earlier passes over this same codebase already reported the findings below. \
 Do not report any of them again, even rephrased or with a different title. Look \
 at contracts, functions, and guarantees not yet covered by this list.\n\n"
-    "{already_found}\n\n"
-    "# Codebase\n{codebase}"
+    "{already_found}"
 )
 
 _EXCLUSION_PROMPTS: dict[str, tuple[str, str]] = {
