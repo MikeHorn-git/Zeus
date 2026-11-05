@@ -1,10 +1,10 @@
-"""Module 3: reconcile the pooled findings from six lanes into one final list.
+"""Module 3: reconcile the pooled findings from seven lanes into one final list.
 
-Five specialists each read the same codebase through a different lens (see
-`zeus/specialists.py`), and a sixth lane — Module 2's existing context-aware
+Six specialists each read the same codebase through a different lens (see
+`zeus/specialists.py`), and a seventh lane — Module 2's existing context-aware
 general hunter, looped via `agent.find_bugs_loop`, fanned out in the same batch
 by `orchestrator.run_specialists_parallel` — reads it broadly, unfocused. All
-six can legitimately disagree, overlap, or flag the same root cause in
+seven can legitimately disagree, overlap, or flag the same root cause in
 different words. Deduplicating that pool with string matching or a similarity
 threshold would throw away exactly the judgment this course is teaching:
 whether two findings are "the same bug" is a reasoning question — does
@@ -41,10 +41,11 @@ from .specialists import SPECIALISTS
 
 # --- The system prompt: who the judge is and how it must behave. ------------
 JUDGE_SYSTEM_PROMPT = """\
-You are the senior reviewer on a smart-contract security audit. Six auditors \
-each independently reviewed the same codebase: five specialists, each \
+You are the senior reviewer on a smart-contract security audit. Seven auditors \
+each independently reviewed the same codebase: six specialists, each \
 looking through a different focused lens (state machine correctness, trust \
-boundaries, arithmetic, staleness, edge cases), plus one generalist who read \
+boundaries, arithmetic, staleness, edge cases, Solana/Anchor account model), \
+plus one generalist who read \
 the whole codebase broadly without a specific lens. Your job is to take \
 their pooled findings and produce the one final list that would go in the \
 report - and unlike them, you have the codebase in front of you too. Use it: \
@@ -69,7 +70,7 @@ gets the benefit of the doubt.
 # placeholders are filled in judge_findings below. Note: the doubled braces
 # `{{ }}` are str.format escaping for the literal JSON shown to the model.
 JUDGE_USER_PROMPT_TEMPLATE = """\
-Below are the findings reported by six auditors — five specialists plus one \
+Below are the findings reported by seven auditors — six specialists plus one \
 generalist — each of whom reviewed the full codebase independently. \
 Reconcile them into the final findings list for this audit.
 
@@ -178,7 +179,7 @@ return {{"findings": []}}.
 """
 
 # Look up a lane's display name by key, for formatting the pool below. Covers
-# the 5 specialist keys from SPECIALISTS plus the general hunter's key, which
+# the 6 specialist keys from SPECIALISTS plus the general hunter's key, which
 # isn't a specialist and so isn't in that list.
 _LANE_NAMES = {s["key"]: s["name"] for s in SPECIALISTS}
 _LANE_NAMES[GENERAL_HUNTER_KEY] = "General Hunter (broad, unfocused pass)"
@@ -222,7 +223,7 @@ def judge_findings(
     Args:
         findings_by_specialist: the output of
             orchestrator.run_specialists_parallel — findings keyed by which
-            lane reported them (the 5 specialist keys plus
+            lane reported them (the 6 specialist keys plus
             orchestrator.GENERAL_HUNTER_KEY).
         codebase: the same concatenated .sol source every lane already read
             (see codebase.load_codebase). The judge cross-checks each

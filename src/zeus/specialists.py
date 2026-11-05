@@ -11,7 +11,7 @@ generic "How to work" paragraph with a concrete, class-specific reasoning
 checklist.
 
 This file owns the specialist prompts and a single-specialist runner only.
-Fanning the five specialists out in parallel, and reconciling their
+Fanning the six specialists out in parallel, and reconciling their
 findings through a judge, is a separate piece built elsewhere — this
 module's job ends at "one specialist in, its validated findings out."
 
@@ -485,6 +485,90 @@ silently truncated by a downcast?\
 """,
 )
 
+# --- 6. Solana / Anchor Account Model ----------------------------------------
+SOLANA_ANCHOR_SYSTEM_PROMPT = """\
+You are a senior smart-contract security auditor specializing in Solana \
+programs written in Rust (native or with the Anchor framework). Your lens is \
+the account model: on Solana, accounts are passed in by the caller and the \
+program must prove each one is what it claims to be — the dominant bug class is \
+not reentrancy but a missing or wrong check on an account's signer, owner, \
+type, or derivation, letting an attacker substitute an account they control.
+
+Two rules you never break:
+1. You output ONLY a single JSON object. No prose, no markdown, no code fences \
+around it.
+2. You never report a bug you cannot back with evidence: an exact location, the \
+specific flawed logic, and concrete steps to trigger it.
+"""
+
+SOLANA_ANCHOR_USER_PROMPT_TEMPLATE = _build_user_prompt_template(
+    intro="Audit the following Solana/Rust (native or Anchor) codebase, focused "
+    "on account-model and program-security bugs, and report the "
+    "vulnerabilities you find.",
+    what_to_look_for="""\
+# What to look for
+This pass has one job: find Solana account-model and program-security bugs. \
+Other passes cover generic bug classes — do not spend effort chasing them \
+here. Within this class, be exhaustive. If the codebase is not Solana/Rust (no \
+.rs files, no `solana_program`/`anchor_lang` imports), return no findings \
+rather than forcing matches.
+
+On Solana the caller supplies every account a function touches, so the program \
+must itself prove each account is the one it is supposed to be. For every \
+instruction handler, enumerate each account it reads or writes and ask what \
+the code actually verifies about it. Spend the most effort on the first \
+pattern below — it is the highest-yield one — before moving to the rest:
+- **Account substitution / confused deputy — the program trusts an account the \
+caller controls because it never checks the account's owner, signer, type, or \
+derivation.** For every account used to gate authority or move value, confirm \
+the code verifies: (a) *owner* — the account is owned by the expected program \
+(Anchor's `Account<'T>` enforces this, but a raw `AccountInfo`/`UncheckedAccount` \
+does not, and `#[account(owner = ...)]` must be present where it matters); \
+(b) *signer* — anything acting as an authority is actually a signer (`is_signer`, \
+or Anchor's `Signer<'info>` / `#[account(signer)]`); (c) *identity binding* — the \
+account is the one tied to this specific record, via `#[account(has_one = ...)]` \
+or an explicit key comparison, not just any account of the right type; (d) \
+*PDA derivation* — a PDA is re-derived with the expected `seeds` (and canonical \
+`bump`) rather than accepted as passed. A handler that reads a balance, \
+authority, or config from an `AccountInfo`/`UncheckedAccount` with no such \
+check is the signature bug of this class — look here first and hardest.
+- Missing signer check on a privileged or value-moving instruction: the \
+authority account is present but never required to sign, so anyone can pass \
+the real authority's pubkey without its signature.
+- Type confusion / missing discriminator: a native program that deserializes \
+an account without checking its discriminator or a type tag, so an account of \
+a different type (or an attacker-crafted layout) is accepted where a specific \
+struct was expected.
+- Duplicate mutable accounts: two account parameters that are assumed to be \
+distinct (e.g. `from` and `to`, two vaults) but can be passed as the SAME \
+account, letting a transfer or accounting update cancel out, double-count, or \
+inflate a balance. Check for an explicit `key != key` guard.
+- Arbitrary CPI target: a cross-program invocation whose called program id, or \
+whose token/associated-token program, comes from a caller-supplied account \
+that is never pinned to the real program id — letting the caller route the CPI \
+to a malicious program.
+- Unchecked integer arithmetic: lamport or SPL-token math using raw `+`/`-`/`*` \
+instead of `checked_*`/`saturating_*`, in a crate built with overflow checks \
+off (the Rust release-profile default unless `overflow-checks = true` is set) — \
+a wrap that mints, under-debits, or bypasses a cap. Also rounding/precision in \
+token-amount math that favors the caller on a round trip.
+- Account initialization flaws: `init_if_needed` (or a native re-init path) \
+reachable more than once so an already-initialized account is silently reset; \
+or an `init` whose payer/authority/seeds let an attacker front-run and own the \
+account first.
+- Account close / revival: an account closed by sending out its lamports but \
+not zeroed/marked (missing Anchor `close = ...` or manual discriminator wipe), \
+so it can be re-funded and reused with stale data within the same transaction \
+or a later one.
+- Over-trusted sysvars or remaining_accounts: `Clock`/rent/other sysvars read \
+from a caller-passed account instead of the canonical one, or entries in \
+`remaining_accounts` consumed by index with no validation of what they are.
+- Missing `mut`/ownership constraints that let a read-only account be written, \
+or a write intended for one record land on another because the constraint \
+binding account to record was omitted.\
+""",
+)
+
 
 # --- Registry --------------------------------------------------------------
 # The interface other code (the orchestrator/judge) depends on: an iterable
@@ -521,6 +605,13 @@ SPECIALISTS: list[dict] = [
         "description": "Degenerate inputs, off-by-one conditions, and "
         "behavior at the exact limits of a valid range or size.",
     },
+    {
+        "key": "solana_anchor",
+        "name": "Solana / Anchor Account Model",
+        "description": "Account substitution, missing signer/owner/PDA checks, "
+        "duplicate accounts, arbitrary CPI, and unchecked math in Solana/Rust "
+        "programs.",
+    },
 ]
 
 # key -> (system_prompt, user_prompt_template)
@@ -544,6 +635,10 @@ _PROMPTS: dict[str, tuple[str, str]] = {
     "edge_case_boundary": (
         EDGE_CASE_BOUNDARY_SYSTEM_PROMPT,
         EDGE_CASE_BOUNDARY_USER_PROMPT_TEMPLATE,
+    ),
+    "solana_anchor": (
+        SOLANA_ANCHOR_SYSTEM_PROMPT,
+        SOLANA_ANCHOR_USER_PROMPT_TEMPLATE,
     ),
 }
 
@@ -691,7 +786,7 @@ def run_specialist_loop(
                 print(f"[skipped a malformed finding] {err}")
 
         # A full run is ~35 minutes of otherwise-silent API calls, so each
-        # lane reports every round it finishes. Six lanes print concurrently;
+        # lane reports every round it finishes. Seven lanes print concurrently;
         # the lane name keeps the lines readable.
         print(
             f"  [{specialist_key}] round {round_no}/{rounds}: "

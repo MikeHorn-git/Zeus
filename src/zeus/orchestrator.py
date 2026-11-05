@@ -4,22 +4,22 @@ each one looped.
 This file is pure plumbing, not reasoning. The reasoning lives in each
 specialist's own prompt (see `zeus/specialists.py`) — a focused lens on one
 vulnerability class, run over the same codebase and context every other lane
-sees. What this file adds is the fan-out itself: running all five specialists
+sees. What this file adds is the fan-out itself: running all six specialists
 AND Module 2's context-aware general hunter concurrently, in the same batch,
-rather than one after another. The general hunter rides along as a sixth,
+rather than one after another. The general hunter rides along as a seventh,
 unfocused lane — broad instead of specialized — so its findings feed into the
 judge alongside the specialists' instead of being treated as a separate,
 earlier stage. That is also why this fan-out buys the specialists their
-parallelism for free: five extra focused lenses, same wall-clock time as
-running the general hunter alone, because all six calls are in flight
-together, not five calls stacked in sequence after the general hunter
+parallelism for free: six extra focused lenses, same wall-clock time as
+running the general hunter alone, because all seven calls are in flight
+together, not seven calls stacked in sequence after the general hunter
 finishes.
 
 Every lane is looped, not single-shot: each specialist runs through
 `specialists.run_specialist_loop` (Module 2's self-excluding loop, applied
 per specialist) and the general hunter runs through `agent.find_bugs_loop`
 (the same loop Module 2 shipped) instead of a single context-aware pass. The
-six lanes still run concurrently with each other - only each lane's own
+seven lanes still run concurrently with each other - only each lane's own
 `rounds` passes are sequential within that lane, exactly mirroring how
 Module 2's loop worked before any specialists existed.
 
@@ -38,7 +38,7 @@ from .specialists import SPECIALISTS, run_specialist_loop
 # The general hunter's lane key, alongside the specialist keys from
 # SPECIALISTS. Not a specialist itself — Module 2's existing broad,
 # context-aware, looped pass — but it goes in the same pool/dict as one more
-# named lane, so the judge reconciles across all six rather than treating it
+# named lane, so the judge reconciles across all seven rather than treating it
 # separately.
 GENERAL_HUNTER_KEY = "general_hunter"
 
@@ -52,7 +52,7 @@ _DEFAULT_LANE_ROUNDS = 10
 def run_specialists_parallel(
     codebase: str, context: str, rounds: int = _DEFAULT_LANE_ROUNDS
 ) -> dict[str, list[Finding]]:
-    """Run all 5 specialists AND the general hunter concurrently, one batch,
+    """Run all 6 specialists AND the general hunter concurrently, one batch,
     each one looped for `rounds` rounds internally.
 
     Args:
@@ -64,22 +64,22 @@ def run_specialists_parallel(
             setup Module 3 was measured with).
 
     Returns:
-        A dict mapping each lane's key to its list of Finding objects: the 5
+        A dict mapping each lane's key to its list of Finding objects: the 6
         specialist keys from SPECIALISTS, plus GENERAL_HUNTER_KEY. Deliberately
         NOT flattened into one list — the judge needs to know which lens found
         what to reconcile them intelligently. A lane that fails contributes an
         empty list under its key rather than dropping out of the dict
-        entirely, so the judge always sees all six keys.
+        entirely, so the judge always sees all seven keys.
     """
     findings_by_specialist: dict[str, list[Finding]] = {}
 
-    # One worker per lane — five specialists plus the general hunter, six
+    # One worker per lane — six specialists plus the general hunter, seven
     # long-lived threads (each now runs `rounds` sequential calls, not one),
     # not a pool sized for reuse. Submitting the general hunter into this
     # SAME executor (rather than calling it before or after) is what keeps
     # the specialists' extra coverage from costing extra wall-clock time -
     # total fan-out time is bounded by the slowest lane's `rounds` calls, not
-    # the sum of all six lanes' calls.
+    # the sum of all seven lanes' calls.
     total_lanes = len(SPECIALISTS) + 1
     with ThreadPoolExecutor(max_workers=total_lanes) as executor:
         future_to_key = {
