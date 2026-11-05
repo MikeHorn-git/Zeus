@@ -28,7 +28,7 @@ findings into one final list with an LLM judge (`zeus/judge.py`'s
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import llm
@@ -131,7 +131,7 @@ def _save_run(
     Returns the path written, so the caller can print it.
     """
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     path = RUNS_DIR / f"run-{stamp}.json"
 
     payload = {

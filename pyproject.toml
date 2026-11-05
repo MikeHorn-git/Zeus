@@ -1,0 +1,20 @@
+[project]
+name = "zeus"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "MikeHorn-git", email = "MikeHornProton@proton.me" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "python-dotenv>=1.0,<2",
+]
+
+[project.scripts]
+zeus = "zeus.run:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
