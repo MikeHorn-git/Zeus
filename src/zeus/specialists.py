@@ -574,45 +574,74 @@ binding account to record was omitted.\
 # The interface other code (the orchestrator/judge) depends on: an iterable
 # list of specialist metadata, plus run_specialist(codebase, context, key)
 # to execute exactly one of them.
+#
+# Each specialist carries a "lang" tag — "solidity" or "rust" — naming the
+# language its lens is written for. A run picks one language (see run.py's
+# --solidity / --rust flags) and `specialists_for(lang)` keeps only that
+# language's lanes, so you never spend tokens pointing a Solidity lens at Rust
+# code or vice versa. The first five lenses are generic bug classes but phrased
+# in Solidity terms (msg.sender, require, .sol locations); the sixth is the
+# Solana account model. Add more Rust lenses by tagging them "rust".
 SPECIALISTS: list[dict] = [
     {
         "key": "state_lifecycle",
         "name": "State & Lifecycle Completeness",
+        "lang": "solidity",
         "description": "Multi-step entities whose creation, transition, or "
         "destruction paths fail to keep all their coupled state in sync.",
     },
     {
         "key": "trust_boundary",
         "name": "Trust Boundary & Permissionless Abuse",
+        "lang": "solidity",
         "description": "Functions reachable by the wrong caller, or missing/"
         "inverted/misdirected permission checks.",
     },
     {
         "key": "arithmetic_formula",
         "name": "Arithmetic & Formula Correctness",
+        "lang": "solidity",
         "description": "Rounding, overflow/underflow, and formulas that "
         "don't match their intended economic math.",
     },
     {
         "key": "temporal_staleness",
         "name": "Temporal State & Staleness",
+        "lang": "solidity",
         "description": "Values read, validated, or reused at the wrong "
         "point in time relative to when they should be locked in.",
     },
     {
         "key": "edge_case_boundary",
         "name": "Edge Case & Boundary",
+        "lang": "solidity",
         "description": "Degenerate inputs, off-by-one conditions, and "
         "behavior at the exact limits of a valid range or size.",
     },
     {
         "key": "solana_anchor",
         "name": "Solana / Anchor Account Model",
+        "lang": "rust",
         "description": "Account substitution, missing signer/owner/PDA checks, "
         "duplicate accounts, arbitrary CPI, and unchecked math in Solana/Rust "
         "programs.",
     },
 ]
+
+
+def specialists_for(lang: str) -> list[dict]:
+    """Return the specialist metadata entries whose "lang" tag matches `lang`.
+
+    Args:
+        lang: the canonical language name ("solidity" or "rust").
+
+    Returns:
+        The subset of SPECIALISTS for that language, in registry order. May be
+        empty if no specialist targets the language (the caller decides whether
+        that is an error).
+    """
+    return [s for s in SPECIALISTS if s["lang"] == lang]
+
 
 # key -> (system_prompt, user_prompt_template)
 _PROMPTS: dict[str, tuple[str, str]] = {

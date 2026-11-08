@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .agent import find_bugs_loop
 from .schema import Finding
-from .specialists import SPECIALISTS, run_specialist_loop
+from .specialists import run_specialist_loop, specialists_for
 
 # The general hunter's lane key, alongside the specialist keys from
 # SPECIALISTS. Not a specialist itself — Module 2's existing broad,
@@ -50,43 +50,53 @@ _DEFAULT_LANE_ROUNDS = 10
 
 
 def run_specialists_parallel(
-    codebase: str, context: str, rounds: int = _DEFAULT_LANE_ROUNDS
+    codebase: str, context: str, lang: str, rounds: int = _DEFAULT_LANE_ROUNDS
 ) -> dict[str, list[Finding]]:
-    """Run all 6 specialists AND the general hunter concurrently, one batch,
-    each one looped for `rounds` rounds internally.
+    """Run the specialists for `lang` AND the general hunter concurrently, one
+    batch, each one looped for `rounds` rounds internally.
+
+    Only the specialists tagged for `lang` run (see specialists.specialists_for).
+    Picking one language per run is the main token lever: a Rust run fans out
+    just the Solana lens plus the general hunter instead of all six lenses, so
+    you never pay to point a Solidity lens at Rust code or vice versa.
 
     Args:
-        codebase: the concatenated .sol source (see codebase.load_codebase).
+        codebase: the concatenated source (see codebase.load_codebase), already
+            loaded for this same `lang`.
         context: the output of context.build_context(codebase) — every lane,
             specialist or general, reasons over the same protocol context.
+        lang: the canonical language name ("solidity" or "rust"); selects which
+            specialists fan out.
         rounds: how many self-excluding rounds each lane runs internally
             (same meaning as find_bugs_loop's `rounds` - default 10, the
             setup Module 3 was measured with).
 
     Returns:
-        A dict mapping each lane's key to its list of Finding objects: the 6
-        specialist keys from SPECIALISTS, plus GENERAL_HUNTER_KEY. Deliberately
-        NOT flattened into one list — the judge needs to know which lens found
-        what to reconcile them intelligently. A lane that fails contributes an
-        empty list under its key rather than dropping out of the dict
-        entirely, so the judge always sees all seven keys.
+        A dict mapping each lane's key to its list of Finding objects: the
+        specialist keys for `lang`, plus GENERAL_HUNTER_KEY. Deliberately NOT
+        flattened into one list — the judge needs to know which lens found what
+        to reconcile them intelligently. A lane that fails contributes an empty
+        list under its key rather than dropping out of the dict entirely, so the
+        judge always sees every lane that ran.
     """
     findings_by_specialist: dict[str, list[Finding]] = {}
 
-    # One worker per lane — six specialists plus the general hunter, seven
-    # long-lived threads (each now runs `rounds` sequential calls, not one),
+    lanes = specialists_for(lang)
+
+    # One worker per lane — the language's specialists plus the general hunter,
+    # each a long-lived thread (each runs `rounds` sequential calls, not one),
     # not a pool sized for reuse. Submitting the general hunter into this
     # SAME executor (rather than calling it before or after) is what keeps
     # the specialists' extra coverage from costing extra wall-clock time -
     # total fan-out time is bounded by the slowest lane's `rounds` calls, not
-    # the sum of all seven lanes' calls.
-    total_lanes = len(SPECIALISTS) + 1
+    # the sum of all lanes' calls.
+    total_lanes = len(lanes) + 1
     with ThreadPoolExecutor(max_workers=total_lanes) as executor:
         future_to_key = {
             executor.submit(
                 run_specialist_loop, codebase, context, specialist["key"], rounds
             ): specialist["key"]
-            for specialist in SPECIALISTS
+            for specialist in lanes
         }
         future_to_key[executor.submit(find_bugs_loop, codebase, context, rounds)] = (
             GENERAL_HUNTER_KEY

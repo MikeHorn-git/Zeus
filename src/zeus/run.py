@@ -1,26 +1,32 @@
 """CLI: point zeus at a directory of contracts and print what it finds.
 
-    python -m zeus.run                      # scans the default target
-    python -m zeus.run path/to/contracts    # scans a directory you choose
-    python -m zeus.run --context            # Module 2: context + single hunt
-    python -m zeus.run --loop               # Module 2: context + 5-round loop
-    python -m zeus.run --loop 3             # Module 2: context + N-round loop
-    python -m zeus.run --specialists        # Module 3: context + fan-out (10 rounds/lane) + judge
-    python -m zeus.run --specialists 5      # Module 3: same, N rounds per lane
+    python -m zeus.run --solidity                   # scan the default target
+    python -m zeus.run --solidity path/to/contracts # a Solidity dir you choose
+    python -m zeus.run --rust path/to/program/src   # a Solana/Rust program
+    python -m zeus.run --solidity --context         # Module 2: context + single hunt
+    python -m zeus.run --solidity --loop            # Module 2: context + 5-round loop
+    python -m zeus.run --solidity --loop 3          # Module 2: context + N-round loop
+    python -m zeus.run --rust --specialists         # Module 3: context + fan-out (10 rounds/lane) + judge
+    python -m zeus.run --rust --specialists 5       # Module 3: same, N rounds per lane
 
-With no flags this is still the whole L2 harness, end to end: load the
-codebase, run the plain agent, print the findings — unchanged from Module 1.
-`--context` and `--loop` opt into Module 2's additions
+A language flag is REQUIRED and exclusive: pass exactly one of --solidity or
+--rust. It picks both the files to load (.sol vs .rs) and which specialists
+fan out, so a run is always one language — you never spend tokens pointing a
+Solidity lens at Rust code or vice versa.
+
+With just the language flag this is still the whole L2 harness, end to end:
+load the codebase, run the plain agent, print the findings — unchanged from
+Module 1. `--context` and `--loop` opt into Module 2's additions
 (`zeus/context.py`'s `build_context`, plus `zeus/agent.py`'s
 `find_bugs_with_context` and `find_bugs_loop`): `--context` builds a protocol-
 context document then runs one context-aware hunt; `--loop` does the same but
 runs the exclusion loop for several rounds (5 by default, or pass a number).
 `--specialists` opts into Module 3's addition: after building context, it
-fans out five specialist lenses (`zeus/specialists.py`) AND Module 2's
-context-aware general hunter concurrently in one batch (see
+fans out the chosen language's specialist lenses (`zeus/specialists.py`) AND
+Module 2's context-aware general hunter concurrently in one batch (see
 `zeus/orchestrator.py`'s `run_specialists_parallel` — the general hunter
-rides along as a sixth lane so the fan-out costs no extra wall-clock time
-over running the general hunter alone), then reconciles all six lanes' pooled
+rides along as one more lane so the fan-out costs no extra wall-clock time
+over running the general hunter alone), then reconciles all lanes' pooled
 findings into one final list with an LLM judge (`zeus/judge.py`'s
 `judge_findings`). This is the first flag that adds a judge — `--context` and
 `--loop` still print their raw findings unscored.
@@ -38,6 +44,7 @@ from .context import build_context
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
 from .schema import Finding
+from .specialists import specialists_for
 
 # Any .env is already loaded by the package import (see zeus/__init__.py); zeus
 # needs no API key, so there is nothing required to load here.
@@ -61,33 +68,55 @@ _DEFAULT_LOOP_ROUNDS = 5
 _DEFAULT_SPECIALIST_ROUNDS = 10
 
 
-def _parse_args(argv: list[str]) -> tuple[Path, bool, int | None, int | None, bool]:
-    """Parse the CLI's tiny surface: an optional target path, plus Module 2's
-    and Module 3's opt-in flags.
+def _parse_args(
+    argv: list[str],
+) -> tuple[Path, str | None, bool, bool, int | None, int | None, bool]:
+    """Parse the CLI's tiny surface: an optional target path, the required
+    language flag, plus Module 2's and Module 3's opt-in flags.
 
     Kept as plain argv scanning rather than argparse — this mirrors the rest
     of the harness's philosophy of a few readable lines over a dependency.
 
+    The language flag (--solidity or --rust) is required and mutually
+    exclusive: it decides which files load_codebase reads AND which specialists
+    fan out, so exactly one language runs per invocation. main() enforces
+    presence and exclusivity.
+
     Returns:
-        (target, use_context, loop_rounds, specialist_rounds, save). loop_rounds
-        is None unless --loop was passed, in which case it is the round count
-        (default _DEFAULT_LOOP_ROUNDS). --loop implies context, same as
-        find_bugs_loop's own signature requires. specialist_rounds is None
-        unless --specialists was passed, in which case it is the per-lane
-        round count (default _DEFAULT_SPECIALIST_ROUNDS); it implies context
-        too, same reasoning. save is True if --save was passed, which writes
-        the findings to target/runs/ as JSON (see _save_run).
+        (target, lang, lang_conflict, use_context, loop_rounds,
+        specialist_rounds, save). lang is the canonical language ("solidity" or
+        "rust") or None if no language flag was passed; lang_conflict is True if
+        both languages were requested. loop_rounds is None unless --loop was
+        passed, in which case it is the round count (default
+        _DEFAULT_LOOP_ROUNDS). --loop implies context, same as find_bugs_loop's
+        own signature requires. specialist_rounds is None unless --specialists
+        was passed, in which case it is the per-lane round count (default
+        _DEFAULT_SPECIALIST_ROUNDS); it implies context too, same reasoning.
+        save is True if --save was passed, which writes the findings to
+        target/runs/ as JSON (see _save_run).
     """
     target = DEFAULT_TARGET
+    lang: str | None = None
+    lang_conflict = False
     use_context = False
     loop_rounds: int | None = None
     specialist_rounds: int | None = None
     save = False
 
+    def _choose_lang(chosen: str) -> None:
+        nonlocal lang, lang_conflict
+        if lang is not None and lang != chosen:
+            lang_conflict = True
+        lang = chosen
+
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "--context":
+        if arg == "--solidity":
+            _choose_lang("solidity")
+        elif arg == "--rust":
+            _choose_lang("rust")
+        elif arg == "--context":
             use_context = True
         elif arg == "--save":
             save = True
@@ -107,7 +136,15 @@ def _parse_args(argv: list[str]) -> tuple[Path, bool, int | None, int | None, bo
             target = Path(arg)
         i += 1
 
-    return target, use_context, loop_rounds, specialist_rounds, save
+    return (
+        target,
+        lang,
+        lang_conflict,
+        use_context,
+        loop_rounds,
+        specialist_rounds,
+        save,
+    )
 
 
 def _print_finding(index: int, finding: Finding) -> None:
@@ -122,7 +159,7 @@ def _print_finding(index: int, finding: Finding) -> None:
 
 
 def _save_run(
-    findings: list[Finding], target: Path, codebase_chars: int, agent: str
+    findings: list[Finding], target: Path, codebase_chars: int, agent: str, lang: str
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -138,6 +175,7 @@ def _save_run(
         "_meta": {
             "note": "Output of zeus, captured as returned (not cherry-picked).",
             "target": str(target),
+            "lang": lang,
             "codebase_chars": codebase_chars,
             "agent": agent,
             "backend": "claude-code-cli",
@@ -150,15 +188,39 @@ def _save_run(
 
 
 def main() -> None:
-    target, use_context, loop_rounds, specialist_rounds, save = _parse_args(
-        sys.argv[1:]
-    )
+    (
+        target,
+        lang,
+        lang_conflict,
+        use_context,
+        loop_rounds,
+        specialist_rounds,
+        save,
+    ) = _parse_args(sys.argv[1:])
+
+    # The language flag is required and exclusive: it picks both the files to
+    # load and the specialists to run, so a run is always exactly one language.
+    if lang_conflict:
+        print(
+            "error: choose only one language — pass --solidity OR --rust, not both.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if lang is None:
+        print(
+            "error: a language is required. Pass --solidity for .sol contracts "
+            "or --rust for .rs programs. Running one language "
+            "loads only its files and runs only its specialists, which keeps "
+            "token usage down.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # Start token accounting fresh, so the summary at the end covers only this run.
     llm.reset_usage()
 
-    print(f"Loading codebase from: {target}")
-    codebase = load_codebase(str(target))
+    print(f"Loading {lang} codebase from: {target}")
+    codebase = load_codebase(str(target), lang)
 
     # --loop and --specialists both imply a context pass too (find_bugs_loop
     # and the specialist fan-out both always reason over invariants, same as
@@ -172,18 +234,18 @@ def main() -> None:
         print("Building protocol context (Module 2's build_context)...")
         context = build_context(codebase)
         print(f"Context built ({len(context):,} chars).\n")
+        n_specialists = len(specialists_for(lang))
         print(
-            f"Fanning out 5 specialists + the general hunter, "
-            f"{specialist_rounds} round(s) each (Module 3's "
+            f"Fanning out {n_specialists} {lang} specialist(s) + the general "
+            f"hunter, {specialist_rounds} round(s) each (Module 3's "
             "run_specialists_parallel)..."
         )
         print(
-            "At 10 rounds this takes ~35 minutes. Each specialist prints a "
-            "line per round; the general hunter reports once, when it "
-            "finishes.\n"
+            "Each specialist prints a line per round; the general hunter "
+            "reports once, when it finishes.\n"
         )
         findings_by_lane = run_specialists_parallel(
-            codebase, context, rounds=specialist_rounds
+            codebase, context, lang, rounds=specialist_rounds
         )
         print(
             "\nReconciling pooled findings with the judge (Module 3's "
@@ -229,7 +291,7 @@ def main() -> None:
     # --save writes the findings (even an empty list) to target/runs/ so you can
     # score your own run against target/GROUND_TRUTH.md, as Step 3 describes.
     if save:
-        path = _save_run(findings, target, len(codebase), agent)
+        path = _save_run(findings, target, len(codebase), agent, lang)
         print(f"\nSaved {len(findings)} finding(s) to {path}")
 
     # Always close with what this run actually cost, in tokens.
