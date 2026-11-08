@@ -179,7 +179,7 @@ def _save_run(
             "codebase_chars": codebase_chars,
             "agent": agent,
             "backend": "claude-code-cli",
-            "model": llm.MODEL,
+            "models": dict(llm.ROLE_MODELS),
         },
         "findings": [f.model_dump() for f in findings],
     }
@@ -240,6 +240,7 @@ def main() -> None:
     # Start token accounting fresh, so the summary at the end covers only this run.
     llm.reset_usage()
 
+    print(f"Models: {llm.describe_routing()}")
     print(f"Loading {lang} codebase from: {target}")
     codebase = load_codebase(str(target), lang)
 

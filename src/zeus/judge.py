@@ -244,7 +244,7 @@ def judge_findings(
         pooled_findings=pooled_findings, codebase=codebase
     )
 
-    raw = llm.complete(JUDGE_SYSTEM_PROMPT, user_prompt, json_mode=True)
+    raw = llm.complete(JUDGE_SYSTEM_PROMPT, user_prompt, json_mode=True, role="judge")
 
     try:
         data = llm.extract_json(raw)

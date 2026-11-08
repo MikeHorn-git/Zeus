@@ -58,4 +58,6 @@ def build_context(codebase: str) -> str:
         model call, not parsed.
     """
     user_prompt = CONTEXT_USER_PROMPT_TEMPLATE.format(codebase=codebase)
-    return llm.complete(CONTEXT_SYSTEM_PROMPT, user_prompt, json_mode=False)
+    return llm.complete(
+        CONTEXT_SYSTEM_PROMPT, user_prompt, json_mode=False, role="context"
+    )

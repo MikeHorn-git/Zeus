@@ -793,8 +793,11 @@ def run_specialist_loop(
         else:
             user_prompt = plain_template.format(codebase=codebase, context=context)
 
+        # Same routing as agent.find_bugs_loop: round 1 on the main model, the
+        # exclusion rounds after it on the cheap one.
+        role = "hunter" if round_no == 1 else "followup"
         try:
-            raw = llm.complete(system_prompt, user_prompt, json_mode=True)
+            raw = llm.complete(system_prompt, user_prompt, json_mode=True, role=role)
         except llm.UsageLimitError as err:
             # Out of quota mid-loop. Stop this lane and return the findings its
             # earlier rounds already produced, instead of letting the exception

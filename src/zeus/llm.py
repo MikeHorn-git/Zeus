@@ -9,6 +9,12 @@ command-line tool in headless mode (`claude -p`). That tool is already
 authenticated with your Claude Code login — your Claude Pro/Max subscription —
 so there is no API key to set and nothing to put in a .env file. To swap
 models, change MODEL below (or set ZEUS_MODEL in your environment).
+
+Not every call deserves the same model. Each call names a role (see
+ROLE_MODELS below): the calls where quality decides the result run on MODEL,
+and the high-volume, lower-stakes calls run on CHEAP_MODEL. That keeps the
+bulk of a run's token spend — and its draw on the subscription's usage cap —
+on the cheap model.
 """
 
 import json
@@ -23,6 +29,39 @@ import threading
 # a very large context window (room for a whole protocol in one pass) and is far
 # cheaper per call than opus. Override per-run with ZEUS_MODEL=opus, etc.
 MODEL = os.environ.get("ZEUS_MODEL", "sonnet")
+
+# The model for low-stakes, high-volume calls. Haiku costs ~1/20th of Sonnet per
+# token. Set ZEUS_CHEAP_MODEL=sonnet (i.e. equal to MODEL) to turn routing off.
+CHEAP_MODEL = os.environ.get("ZEUS_CHEAP_MODEL", "haiku")
+
+# Which model each kind of call uses. Every llm.complete() call names a role:
+#   context  - Module 2's protocol summary. Descriptive, one call: cheap.
+#   hunter   - round 1 of every hunting lane, where most real bugs surface:
+#              main model, because recall here decides what the run can find.
+#   followup - rounds 2+ of a lane's exclusion loop. Most of a run's calls, and
+#              their yield falls off fast: cheap. Extra false positives are
+#              fine, because the judge filters them.
+#   judge    - reconciles and verifies everything against the code; it is the
+#              precision gate, so it stays on the main model.
+# Any role can be overridden with ZEUS_MODEL_<ROLE>, e.g. ZEUS_MODEL_JUDGE=opus.
+# Note: prompt caches are per model, so a lane that moves from MODEL to
+# CHEAP_MODEL at round 2 pays one cache write there; at Haiku prices that is
+# still cheaper than a Sonnet cache read.
+ROLE_MODELS = {
+    role: os.environ.get(f"ZEUS_MODEL_{role.upper()}", default)
+    for role, default in {
+        "context": CHEAP_MODEL,
+        "hunter": MODEL,
+        "followup": CHEAP_MODEL,
+        "judge": MODEL,
+    }.items()
+}
+
+
+def describe_routing() -> str:
+    """One line naming the model behind each role, for the run banner."""
+    return ", ".join(f"{role}={model}" for role, model in ROLE_MODELS.items())
+
 
 # The CLI binary. Normally just "claude" on your PATH; override with ZEUS_CLAUDE
 # if it lives somewhere unusual.
@@ -114,6 +153,9 @@ def _record_usage(envelope: dict, model: str) -> None:
     usage = envelope.get("usage") or {}
     entry = {field: int(usage.get(field, 0) or 0) for field in _TOKEN_FIELDS}
     entry["model"] = model
+    # The concrete model id(s) the alias resolved to, from the envelope's
+    # modelUsage keys - shows e.g. which Haiku "haiku" actually ran.
+    entry["resolved"] = sorted(envelope.get("modelUsage") or {})
     entry["cost_usd"] = float(envelope.get("total_cost_usd") or 0.0)
     with _USAGE_LOCK:
         _USAGE_LOG.append(entry)
@@ -135,21 +177,43 @@ def format_usage() -> str:
     if t["calls"] == 0:
         return "No model calls recorded."
     billable_in = t["input_tokens"] + t["cache_creation_input_tokens"]
-    return "\n".join(
-        [
-            "=== token usage ===",
-            f"  calls:            {t['calls']}",
-            f"  input (fresh):    {t['input_tokens']:,}",
-            f"  cache writes:     {t['cache_creation_input_tokens']:,}",
-            f"  cache reads:      {t['cache_read_input_tokens']:,}  (billed ~10% of fresh)",
-            f"  output:           {t['output_tokens']:,}",
-            f"  billable input:   {billable_in:,}  (fresh + cache writes)",
-            f"  list-price cost:  ${t['cost_usd']:.4f}  (same calls on the metered API)",
-        ]
-    )
+    lines = [
+        "=== token usage ===",
+        f"  calls:            {t['calls']}",
+        f"  input (fresh):    {t['input_tokens']:,}",
+        f"  cache writes:     {t['cache_creation_input_tokens']:,}",
+        f"  cache reads:      {t['cache_read_input_tokens']:,}  (billed ~10% of fresh)",
+        f"  output:           {t['output_tokens']:,}",
+        f"  billable input:   {billable_in:,}  (fresh + cache writes)",
+        f"  list-price cost:  ${t['cost_usd']:.4f}  (same calls on the metered API)",
+    ]
+
+    # Per-model split, so the effect of role routing is measurable: how many
+    # calls and how much of the cost landed on each model.
+    with _USAGE_LOCK:
+        entries = list(_USAGE_LOG)
+    by_model: dict[str, dict] = {}
+    for e in entries:
+        m = by_model.setdefault(
+            e["model"], {"calls": 0, "output": 0, "cost": 0.0, "resolved": set()}
+        )
+        m["calls"] += 1
+        m["output"] += e["output_tokens"]
+        m["cost"] += e["cost_usd"]
+        m["resolved"].update(e["resolved"])
+    lines.append("  by model:")
+    for model, m in sorted(by_model.items()):
+        resolved = f" ({', '.join(sorted(m['resolved']))})" if m["resolved"] else ""
+        lines.append(
+            f"    {model}{resolved}: {m['calls']} call(s), "
+            f"{m['output']:,} output, ${m['cost']:.4f}"
+        )
+    return "\n".join(lines)
 
 
-def complete(system: str, user: str, json_mode: bool = True) -> str:
+def complete(
+    system: str, user: str, json_mode: bool = True, role: str = "hunter"
+) -> str:
     """Send one system + one user message to the model and return the reply text.
 
     Args:
@@ -158,11 +222,21 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
         json_mode: if True, ask the model to return strict JSON. There is no
                    API-level JSON mode here, so we instruct it in the system
                    prompt and parse tolerantly in extract_json().
+        role:      what kind of call this is - a key of ROLE_MODELS, which
+                   picks the model. Defaults to "hunter" (the main model).
 
     Returns:
         The raw text of the model's reply. Parsing is a separate step so the
         caller can decide what to do with it.
+
+    Raises:
+        ValueError: if role is not a key of ROLE_MODELS.
     """
+    if role not in ROLE_MODELS:
+        known = ", ".join(ROLE_MODELS)
+        raise ValueError(f"Unknown role {role!r}. Known roles: {known}")
+    model = ROLE_MODELS[role]
+
     if shutil.which(CLAUDE_BIN) is None:
         raise RuntimeError(
             f"The '{CLAUDE_BIN}' CLI was not found on your PATH. Zeus drives the "
@@ -175,7 +249,7 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
     # --print            : headless, one shot, print and exit.
     # --output-format json: wrap the reply in a JSON envelope we can parse
     #                       reliably (the actual text lands in its "result").
-    # --model            : pick the model (see MODEL above).
+    # --model            : the model for this call's role (see ROLE_MODELS).
     # --system-prompt    : REPLACE Claude Code's default agent persona with ours,
     #                       so the model behaves like the plain auditor we want,
     #                       not a coding agent with tools. The user message goes
@@ -186,7 +260,7 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
         "--output-format",
         "json",
         "--model",
-        MODEL,
+        model,
         "--system-prompt",
         system_prompt,
     ]
@@ -237,7 +311,7 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
             f"The model reported an error: {envelope.get('result') or envelope}"
         )
 
-    _record_usage(envelope, MODEL)
+    _record_usage(envelope, model)
     return envelope.get("result") or ""
 
 

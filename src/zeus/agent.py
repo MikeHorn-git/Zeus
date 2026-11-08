@@ -315,7 +315,7 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
     """
     all_findings: list[Finding] = []
 
-    for _ in range(rounds):
+    for round_idx in range(rounds):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
         if already_found:
             user_prompt = EXCLUSION_USER_PROMPT_TEMPLATE.format(
@@ -326,8 +326,11 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
                 codebase=codebase, context=context
             )
 
+        # Round 1 runs on the main model; the exclusion rounds after it dig for
+        # leftovers at falling yield, so they run on the cheap model.
+        role = "hunter" if round_idx == 0 else "followup"
         try:
-            raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True)
+            raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True, role=role)
         except llm.UsageLimitError as err:
             # Out of quota mid-loop. Stop here and return what earlier rounds
             # already found rather than letting the exception discard them.
