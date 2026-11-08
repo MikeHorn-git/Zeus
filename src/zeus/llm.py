@@ -32,6 +32,50 @@ CLAUDE_BIN = os.environ.get("ZEUS_CLAUDE", "claude")
 # single call and the CLI also spends a few seconds booting, so this is generous.
 TIMEOUT_SECONDS = int(os.environ.get("ZEUS_TIMEOUT", "900"))
 
+
+class UsageLimitError(RuntimeError):
+    """The backend refused a call because a usage/rate limit was hit.
+
+    Raised when the CLI reports HTTP 429 / 'usage_limit_reached' (e.g. the
+    Claude subscription's 5-hour cap). A distinct type — not a bare
+    RuntimeError — so callers can recognise "we are out of quota" and stop
+    cleanly while keeping the findings gathered so far, instead of crashing
+    with a traceback that throws the whole run away.
+    """
+
+
+def _looks_like_usage_limit(envelope: dict) -> bool:
+    """True if a CLI JSON envelope describes a usage/rate-limit rejection."""
+    if envelope.get("api_error_status") == 429:
+        return True
+    code = str(envelope.get("api_error") or "")
+    return "usage_limit" in code or "rate_limit" in code
+
+
+def _usage_limit_message(envelope: dict) -> str:
+    """A short, human-readable message from a usage-limit envelope.
+
+    The CLI's "result" field carries the useful part (e.g. "You've hit your
+    5-hour limit · resets 9:30pm (Europe/Paris)"), so surface that rather than
+    the whole JSON blob.
+    """
+    result = str(envelope.get("result") or "").strip()
+    return result or "Usage/rate limit reached."
+
+
+def _try_parse_envelope(text: str) -> dict | None:
+    """Parse the CLI's JSON envelope, or return None if it isn't JSON.
+
+    Used on the error path, where the CLI may still have printed a JSON
+    envelope to stdout even though it exited non-zero.
+    """
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError, TypeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 # When we want strict JSON back, we cannot rely on an API-level "JSON mode" the
 # way the OpenAI SDK offered one. Instead we tell the model plainly, and lean on
 # extract_json() below to be tolerant. This instruction is appended to the
@@ -163,7 +207,14 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
         )
 
     if proc.returncode != 0:
-        # The CLI prints its own diagnostics to stderr; surface them plainly.
+        # The CLI may still have printed a JSON envelope to stdout even on a
+        # non-zero exit (a 429 does exactly this). Recognise a usage-limit
+        # rejection as its own error so callers can keep partial results,
+        # rather than dumping the whole envelope as a generic failure.
+        envelope = _try_parse_envelope(proc.stdout)
+        if envelope is not None and _looks_like_usage_limit(envelope):
+            raise UsageLimitError(_usage_limit_message(envelope))
+        # Otherwise the CLI prints its own diagnostics to stderr; surface them.
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"The '{CLAUDE_BIN}' CLI exited with an error:\n{detail}")
 
@@ -178,6 +229,10 @@ def complete(system: str, user: str, json_mode: bool = True) -> str:
         )
 
     if envelope.get("is_error"):
+        # Some failures come back with a 0 exit code but is_error set; a
+        # usage-limit rejection can arrive this way too.
+        if _looks_like_usage_limit(envelope):
+            raise UsageLimitError(_usage_limit_message(envelope))
         raise RuntimeError(
             f"The model reported an error: {envelope.get('result') or envelope}"
         )

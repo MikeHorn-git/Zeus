@@ -326,7 +326,16 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
                 codebase=codebase, context=context
             )
 
-        raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True)
+        try:
+            raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True)
+        except llm.UsageLimitError as err:
+            # Out of quota mid-loop. Stop here and return what earlier rounds
+            # already found rather than letting the exception discard them.
+            print(
+                f"[usage limit hit — stopping the loop with "
+                f"{len(all_findings)} finding(s) kept] {err}"
+            )
+            break
 
         try:
             data = llm.extract_json(raw)

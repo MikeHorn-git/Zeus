@@ -187,6 +187,27 @@ def _save_run(
     return path
 
 
+def _dedup(findings: list[Finding]) -> list[Finding]:
+    """Drop obvious duplicates by (title, location), case-insensitive, first
+    seen wins.
+
+    Used only for the degraded fallback when the judge is skipped (usage limit):
+    the judge normally does the real cross-lane reconciliation, so this just
+    trims the most obvious repeats so the raw pooled dump is readable. It is
+    intentionally conservative — it never merges findings that differ in title
+    or location, so it cannot hide a distinct bug.
+    """
+    seen: set[tuple[str, str]] = set()
+    out: list[Finding] = []
+    for f in findings:
+        key = (f.title.strip().lower(), f.location.strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
+
+
 def main() -> None:
     (
         target,
@@ -229,44 +250,80 @@ def main() -> None:
     # byte-for-byte - the two-step "Loaded... / Building context..." staging
     # only applies to Module 2/3's new paths, which have an extra step to
     # narrate.
-    if specialist_rounds is not None:
-        print(f"Loaded {len(codebase):,} chars.")
-        print("Building protocol context (Module 2's build_context)...")
-        context = build_context(codebase)
-        print(f"Context built ({len(context):,} chars).\n")
-        n_specialists = len(specialists_for(lang))
+    # findings and judge_skipped are set inside the dispatch below. Pre-binding
+    # them means the usage-limit handler can always reason about what, if
+    # anything, was gathered before the limit was hit.
+    findings: list[Finding] = []
+    judge_skipped = False
+
+    try:
+        if specialist_rounds is not None:
+            print(f"Loaded {len(codebase):,} chars.")
+            print("Building protocol context (Module 2's build_context)...")
+            context = build_context(codebase)
+            print(f"Context built ({len(context):,} chars).\n")
+            n_specialists = len(specialists_for(lang))
+            print(
+                f"Fanning out {n_specialists} {lang} specialist(s) + the general "
+                f"hunter, {specialist_rounds} round(s) each (Module 3's "
+                "run_specialists_parallel)..."
+            )
+            print(
+                "Each specialist prints a line per round; the general hunter "
+                "reports once, when it finishes.\n"
+            )
+            findings_by_lane = run_specialists_parallel(
+                codebase, context, lang, rounds=specialist_rounds
+            )
+            # The raw, un-reconciled pool from every lane. This is the safety
+            # net: if the judge can't run, these are what we keep rather than
+            # losing the whole run's work.
+            pooled = [f for lane in findings_by_lane.values() for f in lane]
+            print(
+                "\nReconciling pooled findings with the judge (Module 3's "
+                "judge_findings)...\n"
+            )
+            try:
+                findings = judge_findings(findings_by_lane, codebase)
+            except llm.UsageLimitError as err:
+                # The lanes already ran; only the judge hit the limit. Keep the
+                # pooled findings (lightly de-duped) instead of crashing and
+                # discarding ~everything the lanes found.
+                judge_skipped = True
+                findings = _dedup(pooled)
+                print(
+                    f"[usage limit hit at the judge step — skipping reconciliation "
+                    f"and keeping {len(findings)} raw finding(s) from the lanes "
+                    f"(may contain duplicates the judge would have merged)]\n{err}\n"
+                )
+        elif loop_rounds is not None:
+            print(f"Loaded {len(codebase):,} chars.")
+            print("Building protocol context (Module 2's build_context)...\n")
+            context = build_context(codebase)
+            print(f"Running find_bugs_loop for {loop_rounds} round(s)...\n")
+            findings = find_bugs_loop(codebase, context, rounds=loop_rounds)
+        elif use_context:
+            print(f"Loaded {len(codebase):,} chars.")
+            print("Building protocol context (Module 2's build_context)...\n")
+            context = build_context(codebase)
+            print("Asking the context-aware agent...\n")
+            findings = find_bugs_with_context(codebase, context)
+        else:
+            print(f"Loaded {len(codebase):,} chars. Asking the agent...\n")
+            findings = find_bugs(codebase)
+    except llm.UsageLimitError as err:
+        # The limit was hit while building context or in a single-shot hunt —
+        # before any findings existed to keep. Exit cleanly with a readable
+        # message (and the usage summary) instead of a traceback.
         print(
-            f"Fanning out {n_specialists} {lang} specialist(s) + the general "
-            f"hunter, {specialist_rounds} round(s) each (Module 3's "
-            "run_specialists_parallel)..."
+            f"\nerror: {err}\n"
+            "The usage limit was hit before any findings were gathered. "
+            "Retry after your quota resets, or run with fewer rounds.",
+            file=sys.stderr,
         )
-        print(
-            "Each specialist prints a line per round; the general hunter "
-            "reports once, when it finishes.\n"
-        )
-        findings_by_lane = run_specialists_parallel(
-            codebase, context, lang, rounds=specialist_rounds
-        )
-        print(
-            "\nReconciling pooled findings with the judge (Module 3's "
-            "judge_findings)...\n"
-        )
-        findings = judge_findings(findings_by_lane, codebase)
-    elif loop_rounds is not None:
-        print(f"Loaded {len(codebase):,} chars.")
-        print("Building protocol context (Module 2's build_context)...\n")
-        context = build_context(codebase)
-        print(f"Running find_bugs_loop for {loop_rounds} round(s)...\n")
-        findings = find_bugs_loop(codebase, context, rounds=loop_rounds)
-    elif use_context:
-        print(f"Loaded {len(codebase):,} chars.")
-        print("Building protocol context (Module 2's build_context)...\n")
-        context = build_context(codebase)
-        print("Asking the context-aware agent...\n")
-        findings = find_bugs_with_context(codebase, context)
-    else:
-        print(f"Loaded {len(codebase):,} chars. Asking the agent...\n")
-        findings = find_bugs(codebase)
+        print()
+        print(llm.format_usage())
+        sys.exit(1)
 
     # A label for the saved run's _meta, mirroring the mode that produced it.
     if specialist_rounds is not None:
@@ -277,6 +334,8 @@ def main() -> None:
         agent = "zeus.agent.find_bugs_with_context"
     else:
         agent = "zeus.agent.find_bugs (single call)"
+    if judge_skipped:
+        agent += " [JUDGE SKIPPED: usage limit — raw pooled findings, may contain duplicates]"
 
     # Sort worst-first so the scariest thing is at the top.
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
@@ -290,9 +349,17 @@ def main() -> None:
 
     # --save writes the findings (even an empty list) to target/runs/ so you can
     # score your own run against target/GROUND_TRUTH.md, as Step 3 describes.
-    if save:
+    # A judge-skipped run auto-saves even without --save: the whole point of the
+    # fallback is not to lose the work, so the findings always land on disk.
+    if save or judge_skipped:
         path = _save_run(findings, target, len(codebase), agent, lang)
-        print(f"\nSaved {len(findings)} finding(s) to {path}")
+        if judge_skipped and not save:
+            print(
+                f"\n[auto-saved {len(findings)} un-reconciled finding(s) to {path} "
+                "so the usage limit did not cost you the run]"
+            )
+        else:
+            print(f"\nSaved {len(findings)} finding(s) to {path}")
 
     # Always close with what this run actually cost, in tokens.
     print()

@@ -793,7 +793,19 @@ def run_specialist_loop(
         else:
             user_prompt = plain_template.format(codebase=codebase, context=context)
 
-        raw = llm.complete(system_prompt, user_prompt, json_mode=True)
+        try:
+            raw = llm.complete(system_prompt, user_prompt, json_mode=True)
+        except llm.UsageLimitError as err:
+            # Out of quota mid-loop. Stop this lane and return the findings its
+            # earlier rounds already produced, instead of letting the exception
+            # propagate and discard them (the orchestrator would otherwise log
+            # the lane as failed with zero findings).
+            print(
+                f"  [{specialist_key}] usage limit hit — stopping with "
+                f"{len(all_findings)} finding(s) kept: {err}",
+                flush=True,
+            )
+            break
 
         data = None
         try:
