@@ -8,6 +8,11 @@
     python -m zeus.run --solidity --loop 3          # Module 2: context + N-round loop
     python -m zeus.run --rust --specialists         # Module 3: context + fan-out (10 rounds/lane) + judge
     python -m zeus.run --rust --specialists 5       # Module 3: same, N rounds per lane
+    python -m zeus.run --rust --specialists --patience 0  # never stop a lane early
+
+Every loop (--loop and each --specialists lane) stops early once --patience
+rounds in a row (default 2) find nothing new; --patience 0 always runs the full
+round count.
 
 A language flag is REQUIRED and exclusive: pass exactly one of --solidity or
 --rust. It picks both the files to load (.sol vs .rs) and which specialists
@@ -67,10 +72,14 @@ _DEFAULT_LOOP_ROUNDS = 5
 # 10 is the setup Module 3's published numbers were measured with.
 _DEFAULT_SPECIALIST_ROUNDS = 10
 
+# Default early-stop patience for every loop (--loop and each --specialists
+# lane): stop once this many rounds in a row add nothing new. 0 disables it.
+_DEFAULT_PATIENCE = 2
+
 
 def _parse_args(
     argv: list[str],
-) -> tuple[Path, str | None, bool, bool, int | None, int | None, bool]:
+) -> tuple[Path, str | None, bool, bool, int | None, int | None, int, bool]:
     """Parse the CLI's tiny surface: an optional target path, the required
     language flag, plus Module 2's and Module 3's opt-in flags.
 
@@ -84,7 +93,9 @@ def _parse_args(
 
     Returns:
         (target, lang, lang_conflict, use_context, loop_rounds,
-        specialist_rounds, save). lang is the canonical language ("solidity" or
+        specialist_rounds, patience, save). patience is the early-stop
+        patience for every loop (--patience N, default _DEFAULT_PATIENCE;
+        0 disables early stopping). lang is the canonical language ("solidity" or
         "rust") or None if no language flag was passed; lang_conflict is True if
         both languages were requested. loop_rounds is None unless --loop was
         passed, in which case it is the round count (default
@@ -101,6 +112,7 @@ def _parse_args(
     use_context = False
     loop_rounds: int | None = None
     specialist_rounds: int | None = None
+    patience = _DEFAULT_PATIENCE
     save = False
 
     def _choose_lang(chosen: str) -> None:
@@ -126,6 +138,19 @@ def _parse_args(
             if i + 1 < len(argv) and argv[i + 1].isdigit():
                 i += 1
                 loop_rounds = int(argv[i])
+        elif arg == "--patience":
+            # Unlike --loop/--specialists the number is required: a bare
+            # --patience has no sensible meaning.
+            if i + 1 < len(argv) and argv[i + 1].isdigit():
+                i += 1
+                patience = int(argv[i])
+            else:
+                print(
+                    "error: --patience needs a number, e.g. --patience 2 "
+                    "(0 disables early stopping).",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         elif arg == "--specialists":
             specialist_rounds = _DEFAULT_SPECIALIST_ROUNDS
             # Same optional-integer shape as --loop: `--specialists 5`.
@@ -143,6 +168,7 @@ def _parse_args(
         use_context,
         loop_rounds,
         specialist_rounds,
+        patience,
         save,
     )
 
@@ -216,6 +242,7 @@ def main() -> None:
         use_context,
         loop_rounds,
         specialist_rounds,
+        patience,
         save,
     ) = _parse_args(sys.argv[1:])
 
@@ -274,7 +301,7 @@ def main() -> None:
                 "reports once, when it finishes.\n"
             )
             findings_by_lane = run_specialists_parallel(
-                codebase, context, lang, rounds=specialist_rounds
+                codebase, context, lang, rounds=specialist_rounds, patience=patience
             )
             # The raw, un-reconciled pool from every lane. This is the safety
             # net: if the judge can't run, these are what we keep rather than
@@ -302,7 +329,9 @@ def main() -> None:
             print("Building protocol context (Module 2's build_context)...\n")
             context = build_context(codebase)
             print(f"Running find_bugs_loop for {loop_rounds} round(s)...\n")
-            findings = find_bugs_loop(codebase, context, rounds=loop_rounds)
+            findings = find_bugs_loop(
+                codebase, context, rounds=loop_rounds, patience=patience
+            )
         elif use_context:
             print(f"Loaded {len(codebase):,} chars.")
             print("Building protocol context (Module 2's build_context)...\n")
@@ -328,9 +357,12 @@ def main() -> None:
 
     # A label for the saved run's _meta, mirroring the mode that produced it.
     if specialist_rounds is not None:
-        agent = f"zeus.orchestrator.run_specialists_parallel ({specialist_rounds} rounds/lane) + judge"
+        agent = (
+            f"zeus.orchestrator.run_specialists_parallel ({specialist_rounds} "
+            f"rounds/lane, patience {patience}) + judge"
+        )
     elif loop_rounds is not None:
-        agent = f"zeus.agent.find_bugs_loop ({loop_rounds} rounds)"
+        agent = f"zeus.agent.find_bugs_loop ({loop_rounds} rounds, patience {patience})"
     elif use_context:
         agent = "zeus.agent.find_bugs_with_context"
     else:

@@ -300,13 +300,20 @@ at contracts, functions, and guarantees not yet covered by this list.\n\n"
 )
 
 
-def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding]:
+def find_bugs_loop(
+    codebase: str, context: str, rounds: int = 5, patience: int = 2
+) -> list[Finding]:
     """Run find_bugs_with_context in a loop, excluding what earlier rounds found.
 
     Args:
         codebase: the concatenated .sol source (see codebase.load_codebase).
         context: the output of context.build_context(codebase).
-        rounds: how many sequential passes to run.
+        rounds: the most sequential passes to run.
+        patience: stop early once this many rounds in a row add no new
+            finding; 0 disables early stopping. An empty round leaves the
+            exclusion list unchanged, so the next round sends the exact same
+            prompt again - only sampling variance can turn up anything new.
+            The default of 2 still gives that variance one retry.
 
     Returns:
         The concatenation of every round's findings, in round order. Rounds
@@ -314,6 +321,7 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
         error, once the codebase's evidence-backed bugs run out.
     """
     all_findings: list[Finding] = []
+    empty_streak = 0
 
     for round_idx in range(rounds):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
@@ -340,22 +348,33 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
             )
             break
 
+        # An unparseable reply counts as an empty round (no `continue`), so it
+        # still advances the early-stop streak below.
+        data = None
         try:
             data = llm.extract_json(raw)
         except ValueError:
             print(
                 "[could not parse the model's reply as JSON — treating as no findings]"
             )
-            continue
 
-        if not isinstance(data, dict):
+        if data is not None and not isinstance(data, dict):
             print("[model reply was not a JSON object — treating as no findings]")
-            continue
+            data = None
 
-        for item in data.get("findings", []):
+        before = len(all_findings)
+        for item in (data or {}).get("findings", []):
             try:
                 all_findings.append(Finding(**item))
             except (ValidationError, TypeError) as err:
                 print(f"[skipped a malformed finding] {err}")
+
+        empty_streak = 0 if len(all_findings) > before else empty_streak + 1
+        if patience and empty_streak >= patience and round_idx + 1 < rounds:
+            print(
+                f"[{empty_streak} round(s) in a row found nothing new — stopping "
+                f"early after round {round_idx + 1}/{rounds}]"
+            )
+            break
 
     return all_findings

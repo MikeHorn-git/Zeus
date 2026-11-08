@@ -50,7 +50,11 @@ _DEFAULT_LANE_ROUNDS = 10
 
 
 def run_specialists_parallel(
-    codebase: str, context: str, lang: str, rounds: int = _DEFAULT_LANE_ROUNDS
+    codebase: str,
+    context: str,
+    lang: str,
+    rounds: int = _DEFAULT_LANE_ROUNDS,
+    patience: int = 2,
 ) -> dict[str, list[Finding]]:
     """Run the specialists for `lang` AND the general hunter concurrently, one
     batch, each one looped for `rounds` rounds internally.
@@ -67,9 +71,12 @@ def run_specialists_parallel(
             specialist or general, reasons over the same protocol context.
         lang: the canonical language name ("solidity" or "rust"); selects which
             specialists fan out.
-        rounds: how many self-excluding rounds each lane runs internally
+        rounds: the most self-excluding rounds each lane runs internally
             (same meaning as find_bugs_loop's `rounds` - default 10, the
             setup Module 3 was measured with).
+        patience: each lane stops early once this many rounds in a row add
+            nothing new (0 disables) - see find_bugs_loop. Lanes stop
+            independently: a dried-up lane quits while productive ones go on.
 
     Returns:
         A dict mapping each lane's key to its list of Finding objects: the
@@ -94,13 +101,18 @@ def run_specialists_parallel(
     with ThreadPoolExecutor(max_workers=total_lanes) as executor:
         future_to_key = {
             executor.submit(
-                run_specialist_loop, codebase, context, specialist["key"], rounds
+                run_specialist_loop,
+                codebase,
+                context,
+                specialist["key"],
+                rounds,
+                patience,
             ): specialist["key"]
             for specialist in lanes
         }
-        future_to_key[executor.submit(find_bugs_loop, codebase, context, rounds)] = (
-            GENERAL_HUNTER_KEY
-        )
+        future_to_key[
+            executor.submit(find_bugs_loop, codebase, context, rounds, patience)
+        ] = GENERAL_HUNTER_KEY
 
         print(
             f"  [{GENERAL_HUNTER_KEY}] running {rounds} rounds (Module 2's "

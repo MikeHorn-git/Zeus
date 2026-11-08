@@ -751,7 +751,11 @@ def run_specialist(codebase: str, context: str, specialist_key: str) -> list[Fin
 
 
 def run_specialist_loop(
-    codebase: str, context: str, specialist_key: str, rounds: int = 5
+    codebase: str,
+    context: str,
+    specialist_key: str,
+    rounds: int = 5,
+    patience: int = 2,
 ) -> list[Finding]:
     """Run one specialist in a self-excluding loop, same shape as
     agent.find_bugs_loop: each round after the first is told what earlier
@@ -765,7 +769,10 @@ def run_specialist_loop(
         codebase: the concatenated .sol source (see codebase.load_codebase).
         context: the output of context.build_context(codebase).
         specialist_key: one of the "key" values in SPECIALISTS.
-        rounds: how many sequential passes to run.
+        rounds: the most sequential passes to run.
+        patience: stop the lane once this many rounds in a row add no new
+            finding; 0 disables it. Same rule as agent.find_bugs_loop: an empty
+            round leaves the prompt unchanged, so repeats rarely pay.
 
     Returns:
         The concatenation of every round's findings, in round order.
@@ -783,6 +790,7 @@ def run_specialist_loop(
     _, exclusion_template = _EXCLUSION_PROMPTS[specialist_key]
 
     all_findings: list[Finding] = []
+    empty_streak = 0
 
     for round_no in range(1, rounds + 1):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
@@ -837,5 +845,14 @@ def run_specialist_loop(
             f"{len(all_findings) - before} new finding(s)",
             flush=True,
         )
+
+        empty_streak = 0 if len(all_findings) > before else empty_streak + 1
+        if patience and empty_streak >= patience and round_no < rounds:
+            print(
+                f"  [{specialist_key}] {empty_streak} empty round(s) in a row — "
+                f"stopping early, saving {rounds - round_no} round(s)",
+                flush=True,
+            )
+            break
 
     return all_findings
