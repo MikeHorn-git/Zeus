@@ -219,6 +219,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Target
+target/
+
 # Devenv
 .devenv*
 devenv.local.nix
