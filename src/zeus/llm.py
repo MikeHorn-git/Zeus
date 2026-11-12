@@ -44,9 +44,6 @@ CHEAP_MODEL = os.environ.get("ZEUS_CHEAP_MODEL", "haiku")
 #   judge    - reconciles and verifies everything against the code; it is the
 #              precision gate, so it stays on the main model.
 # Any role can be overridden with ZEUS_MODEL_<ROLE>, e.g. ZEUS_MODEL_JUDGE=opus.
-# Note: prompt caches are per model, so a lane that moves from MODEL to
-# CHEAP_MODEL at round 2 pays one cache write there; at Haiku prices that is
-# still cheaper than a Sonnet cache read.
 ROLE_MODELS = {
     role: os.environ.get(f"ZEUS_MODEL_{role.upper()}", default)
     for role, default in {
@@ -66,6 +63,33 @@ def describe_routing() -> str:
 # The CLI binary. Normally just "claude" on your PATH; override with ZEUS_CLAUDE
 # if it lives somewhere unusual.
 CLAUDE_BIN = os.environ.get("ZEUS_CLAUDE", "claude")
+
+# Prompt caching is OFF for zeus's CLI calls. Each prompt goes in as one user
+# message whose tail changes every round (the "already found" list), and every
+# lane and role sends a different prompt, so the CLI writes the whole
+# ~100k-token prompt to its 1-hour cache - billed at 2x the input price - and
+# almost nothing reads it back. Measured on raydium cp-swap: 882,906 tokens
+# written vs 25,661 read, about 2/3 of the run's cost. With caching off every
+# call bills plain input instead. Set ZEUS_PROMPT_CACHING=1 to turn it back on
+# (e.g. to re-measure after changing how prompts are sent).
+PROMPT_CACHING = os.environ.get("ZEUS_PROMPT_CACHING", "").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+
+def _cli_env() -> dict[str, str]:
+    """The environment for each CLI call: ours, plus caching switched off.
+
+    DISABLE_PROMPT_CACHING is the Claude Code CLI's own switch (it also has
+    per-model variants); any truthy value disables caching for every model.
+    """
+    env = dict(os.environ)
+    if not PROMPT_CACHING:
+        env["DISABLE_PROMPT_CACHING"] = "1"
+    return env
+
 
 # How long to wait for one call before giving up. A full-codebase audit is a big
 # single call and the CLI also spends a few seconds booting, so this is generous.
@@ -129,8 +153,8 @@ _JSON_INSTRUCTION = (
 # orchestrator.py runs lanes in threads, so appends are guarded by a lock
 # (list.append is already atomic under the GIL, but the lock makes the intent
 # explicit). reset_usage() at the start of a run, usage_summary()/format_usage()
-# at the end. cache_read_input_tokens are billed ~10% of fresh input, so they
-# are the number that shows prompt caching actually paying off.
+# at the end. With caching off (the default, see PROMPT_CACHING) both cache
+# fields should read 0; if they don't, the CLI ignored the switch.
 _USAGE_LOG: list[dict] = []
 _USAGE_LOCK = threading.Lock()
 
@@ -273,6 +297,7 @@ def complete(
             text=True,
             timeout=TIMEOUT_SECONDS,
             check=False,
+            env=_cli_env(),
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(

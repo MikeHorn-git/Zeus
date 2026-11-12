@@ -281,14 +281,14 @@ def find_bugs_with_context(codebase: str, context: str) -> list[Finding]:
 # kept surfacing new, real, evidence-backed findings with the sentence gone.
 # The base evidence discipline a few paragraphs up is already enough.
 # Ordering note: the "already found" block goes AFTER the codebase, not before
-# it. This is deliberate, for two reasons that point the same way. (1) Prompt
-# caching: the codebase is the big, unchanging payload; keeping everything up to
-# and including it byte-identical across rounds lets the model backend serve it
-# from cache (a cheap cache read) instead of re-ingesting it every round — only
-# the short, growing exclusion list at the very end changes. (2) Adherence: a
-# "do not repeat these" instruction sits closest to generation when it is last,
-# which is where long-context models follow it most reliably. Keep the
-# "# Codebase\n{codebase}" prefix identical to the template above.
+# it. Adherence: a "do not repeat these" instruction sits closest to
+# generation when it is last, which is where long-context models follow it
+# most reliably. It also keeps everything up to and including the codebase
+# byte-identical across rounds, which a backend that caches prompt prefixes
+# could reuse. Through the Claude CLI that reuse doesn't happen - the prompt
+# is one message, so the changed tail misses the cache - which is why
+# llm.PROMPT_CACHING is off by default. Keep the "# Codebase\n{codebase}"
+# prefix identical to the template above.
 EXCLUSION_USER_PROMPT_TEMPLATE = CONTEXT_AWARE_USER_PROMPT_TEMPLATE.replace(
     "# Codebase\n{codebase}",
     "# Codebase\n{codebase}\n\n"

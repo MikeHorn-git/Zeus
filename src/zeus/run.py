@@ -206,6 +206,7 @@ def _save_run(
             "agent": agent,
             "backend": "claude-code-cli",
             "models": dict(llm.ROLE_MODELS),
+            "prompt_caching": llm.PROMPT_CACHING,
         },
         "findings": [f.model_dump() for f in findings],
     }
@@ -267,7 +268,8 @@ def main() -> None:
     # Start token accounting fresh, so the summary at the end covers only this run.
     llm.reset_usage()
 
-    print(f"Models: {llm.describe_routing()}")
+    caching = "on" if llm.PROMPT_CACHING else "off"
+    print(f"Models: {llm.describe_routing()} (prompt caching {caching})")
     print(f"Loading {lang} codebase from: {target}")
     codebase = load_codebase(str(target), lang)
 

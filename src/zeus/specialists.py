@@ -678,11 +678,10 @@ _PROMPTS: dict[str, tuple[str, str]] = {
 # specialist's loop reasons over the SAME prompt as its single pass except
 # for this one substitution.
 # Ordering note: the "already found" block trails the codebase, same as
-# agent.EXCLUSION_USER_PROMPT_TEMPLATE — keeping everything up to and including
-# the codebase byte-identical across a lane's rounds lets the backend serve the
-# big codebase payload from cache instead of re-ingesting it each round, and
-# puts the "don't repeat" instruction closest to generation. See that template
-# for the full rationale.
+# agent.EXCLUSION_USER_PROMPT_TEMPLATE — it puts the "don't repeat" instruction
+# closest to generation, and keeps the codebase prefix byte-identical across a
+# lane's rounds (cacheable on a prefix-caching backend; the CLI path doesn't
+# reuse it, see llm.PROMPT_CACHING). See that template for the full rationale.
 _ALREADY_FOUND_TAIL = (
     "# Codebase\n{codebase}\n\n"
     "# Already found - do not repeat these\n"
