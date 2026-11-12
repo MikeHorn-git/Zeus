@@ -10,6 +10,12 @@
     python -m zeus.run --rust --specialists 5       # Module 3: same, N rounds per lane
     python -m zeus.run --rust --specialists --patience 0  # never stop a lane early
     python -m zeus.run --rust --specialists --no-trim     # send tests/comments too
+    ZEUS_MODEL_JUDGE=fable python -m zeus.run --rejudge target/runs/run-X.json
+
+--save on a --specialists run also stores each lane's findings from before the
+judge. --rejudge reloads them (with the same target, language and trimming)
+and runs only the judge, so two judge models can be compared on exactly the
+same input; add --save to keep the new verdict.
 
 Every loop (--loop and each --specialists lane) stops early once --patience
 rounds in a row (default 2) find nothing new; --patience 0 always runs the full
@@ -38,6 +44,7 @@ findings into one final list with an LLM judge (`zeus/judge.py`'s
 `--loop` still print their raw findings unscored.
 """
 
+import hashlib
 import json
 import sys
 from datetime import UTC, datetime
@@ -80,7 +87,9 @@ _DEFAULT_PATIENCE = 2
 
 def _parse_args(
     argv: list[str],
-) -> tuple[Path, str | None, bool, bool, int | None, int | None, int, bool, bool]:
+) -> tuple[
+    Path, str | None, bool, bool, int | None, int | None, int, bool, Path | None, bool
+]:
     """Parse the CLI's tiny surface: an optional target path, the required
     language flag, plus Module 2's and Module 3's opt-in flags.
 
@@ -94,7 +103,8 @@ def _parse_args(
 
     Returns:
         (target, lang, lang_conflict, use_context, loop_rounds,
-        specialist_rounds, patience, trim, save). patience is the early-stop
+        specialist_rounds, patience, trim, rejudge, save). rejudge is the
+        saved run file passed to --rejudge, or None. patience is the early-stop
         patience for every loop (--patience N, default _DEFAULT_PATIENCE;
         0 disables early stopping). trim is False if --no-trim was passed
         (send test code, plain comments and blank lines too). lang is the canonical language ("solidity" or
@@ -116,6 +126,7 @@ def _parse_args(
     specialist_rounds: int | None = None
     patience = _DEFAULT_PATIENCE
     trim = True
+    rejudge: Path | None = None
     save = False
 
     def _choose_lang(chosen: str) -> None:
@@ -137,6 +148,17 @@ def _parse_args(
             save = True
         elif arg == "--no-trim":
             trim = False
+        elif arg == "--rejudge":
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                i += 1
+                rejudge = Path(argv[i])
+            else:
+                print(
+                    "error: --rejudge needs a saved run file, e.g. "
+                    "--rejudge target/runs/run-20261112T101500Z.json",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         elif arg == "--loop":
             loop_rounds = _DEFAULT_LOOP_ROUNDS
             # An optional following integer sets the round count: `--loop 3`.
@@ -175,6 +197,7 @@ def _parse_args(
         specialist_rounds,
         patience,
         trim,
+        rejudge,
         save,
     )
 
@@ -197,9 +220,17 @@ def _save_run(
     agent: str,
     lang: str,
     trim: bool,
+    codebase_sha256: str,
+    lanes: dict[str, list[Finding]] | None = None,
+    rejudged_from: Path | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
+
+    For a --specialists (or --rejudge) run, `lanes` holds each lane's raw
+    findings from BEFORE the judge, saved under "lanes" so --rejudge can run
+    another judge over exactly the same input. codebase_sha256 fingerprints
+    the exact blob the judge saw, so a re-judge can tell if the code changed.
 
     The filename is timestamped so it never clobbers run-1.json..run-4.json.
     Returns the path written, so the caller can print it.
@@ -207,30 +238,66 @@ def _save_run(
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     path = RUNS_DIR / f"run-{stamp}.json"
-    # Two saves in the same second would otherwise share a name, and the
-    # second would silently overwrite the first.
+    # Two saves in the same second (e.g. a quick --rejudge right after its
+    # source run) would otherwise share a name, and the second would overwrite
+    # the first - possibly the very file being re-judged.
     n = 1
     while path.exists():
         path = RUNS_DIR / f"run-{stamp}-{n}.json"
         n += 1
 
-    payload = {
-        "_meta": {
-            "note": "Output of zeus, captured as returned (not cherry-picked).",
-            "target": str(target),
-            "lang": lang,
-            "codebase_chars": codebase_chars,
-            "agent": agent,
-            "backend": "claude-code-cli",
-            "models": dict(llm.ROLE_MODELS),
-            "efforts": dict(llm.ROLE_EFFORTS),
-            "prompt_caching": llm.PROMPT_CACHING,
-            "trimmed": trim,
-        },
+    meta = {
+        "note": "Output of zeus, captured as returned (not cherry-picked).",
+        # Absolute, so --rejudge can reload it from any working directory.
+        "target": str(target.expanduser().resolve()),
+        "lang": lang,
+        "codebase_chars": codebase_chars,
+        "codebase_sha256": codebase_sha256,
+        "agent": agent,
+        "backend": "claude-code-cli",
+        "models": dict(llm.ROLE_MODELS),
+        "efforts": dict(llm.ROLE_EFFORTS),
+        "prompt_caching": llm.PROMPT_CACHING,
+        "trimmed": trim,
+    }
+    if rejudged_from is not None:
+        meta["rejudged_from"] = str(rejudged_from)
+    payload: dict = {
+        "_meta": meta,
         "findings": [f.model_dump() for f in findings],
     }
+    if lanes is not None:
+        payload["lanes"] = {
+            key: [f.model_dump() for f in lane] for key, lane in lanes.items()
+        }
     path.write_text(json.dumps(payload, indent=2) + "\n")
     return path
+
+
+def _load_saved_lanes(path: Path) -> tuple[dict, dict[str, list[Finding]]]:
+    """Read a saved run's _meta and its pre-judge lane findings, for --rejudge.
+
+    Exits with a one-line error (not a traceback) if the file is missing or
+    has no saved lanes - only --specialists runs saved after lanes were added
+    to the format carry them.
+    """
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        print(f"error: cannot read run file {path}: {err}", file=sys.stderr)
+        sys.exit(2)
+    if "lanes" not in payload:
+        print(
+            f"error: {path} has no saved lane findings. Only --specialists runs "
+            "made with --save (or auto-saved after a usage limit) carry them.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    lanes = {
+        key: [Finding(**item) for item in items]
+        for key, items in payload["lanes"].items()
+    }
+    return payload["_meta"], lanes
 
 
 def _dedup(findings: list[Finding]) -> list[Finding]:
@@ -264,8 +331,33 @@ def main() -> None:
         specialist_rounds,
         patience,
         trim,
+        rejudge,
         save,
     ) = _parse_args(sys.argv[1:])
+
+    # --rejudge runs only the judge, over the lane findings a previous run
+    # saved. Target, language and trimming come from that run, so the judge
+    # sees the same code the original judge saw.
+    saved_meta: dict = {}
+    saved_lanes: dict[str, list[Finding]] = {}
+    if rejudge is not None:
+        if specialist_rounds is not None or loop_rounds is not None or use_context:
+            print(
+                "error: --rejudge only re-runs the judge; drop --specialists, "
+                "--loop and --context.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        saved_meta, saved_lanes = _load_saved_lanes(rejudge)
+        if lang is not None and lang != saved_meta["lang"]:
+            print(
+                f"error: {rejudge} is a {saved_meta['lang']} run; drop --{lang}.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        lang = saved_meta["lang"]
+        target = Path(saved_meta["target"])
+        trim = saved_meta.get("trimmed", True)
 
     # The language flag is required and exclusive: it picks both the files to
     # load and the specialists to run, so a run is always exactly one language.
@@ -295,6 +387,12 @@ def main() -> None:
     )
     print(f"Loading {lang} codebase from: {target} ({trimming})")
     codebase = load_codebase(str(target), lang, trim=trim)
+    codebase_sha256 = hashlib.sha256(codebase.encode("utf-8")).hexdigest()
+    if rejudge is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
+        print(
+            "warning: the code under the target changed since that run, so this "
+            "judge sees different code than the original judge did."
+        )
 
     # --loop and --specialists both imply a context pass too (find_bugs_loop
     # and the specialist fan-out both always reason over invariants, same as
@@ -308,9 +406,21 @@ def main() -> None:
     # anything, was gathered before the limit was hit.
     findings: list[Finding] = []
     judge_skipped = False
+    # Pre-judge lane findings, saved with the run so it can be re-judged.
+    lanes: dict[str, list[Finding]] | None = None
 
     try:
-        if specialist_rounds is not None:
+        if rejudge is not None:
+            lanes = saved_lanes
+            pooled_count = sum(len(lane) for lane in lanes.values())
+            print(f"Loaded {len(codebase):,} chars.")
+            print(
+                f"Re-judging {pooled_count} lane finding(s) from {rejudge} with "
+                f"judge={llm.ROLE_MODELS['judge']} (original judge: "
+                f"{saved_meta.get('models', {}).get('judge', 'unknown')})...\n"
+            )
+            findings = judge_findings(lanes, codebase)
+        elif specialist_rounds is not None:
             print(f"Loaded {len(codebase):,} chars.")
             print("Building protocol context (Module 2's build_context)...")
             context = build_context(codebase)
@@ -328,6 +438,7 @@ def main() -> None:
             findings_by_lane = run_specialists_parallel(
                 codebase, context, lang, rounds=specialist_rounds, patience=patience
             )
+            lanes = findings_by_lane
             # The raw, un-reconciled pool from every lane. This is the safety
             # net: if the judge can't run, these are what we keep rather than
             # losing the whole run's work.
@@ -368,20 +479,28 @@ def main() -> None:
             findings = find_bugs(codebase)
     except llm.UsageLimitError as err:
         # The limit was hit while building context or in a single-shot hunt —
-        # before any findings existed to keep. Exit cleanly with a readable
-        # message (and the usage summary) instead of a traceback.
-        print(
-            f"\nerror: {err}\n"
-            "The usage limit was hit before any findings were gathered. "
-            "Retry after your quota resets, or run with fewer rounds.",
-            file=sys.stderr,
-        )
+        # before any findings existed to keep — or during a re-judge, whose
+        # lane findings are still safe in the run file. Exit cleanly with a
+        # readable message (and the usage summary) instead of a traceback.
+        if rejudge is not None:
+            hint = (
+                f"The lane findings are still in {rejudge}; re-run --rejudge "
+                "after your quota resets."
+            )
+        else:
+            hint = (
+                "The usage limit was hit before any findings were gathered. "
+                "Retry after your quota resets, or run with fewer rounds."
+            )
+        print(f"\nerror: {err}\n{hint}", file=sys.stderr)
         print()
         print(llm.format_usage())
         sys.exit(1)
 
     # A label for the saved run's _meta, mirroring the mode that produced it.
-    if specialist_rounds is not None:
+    if rejudge is not None:
+        agent = f"zeus.judge.judge_findings (re-judge of {rejudge.name})"
+    elif specialist_rounds is not None:
         agent = (
             f"zeus.orchestrator.run_specialists_parallel ({specialist_rounds} "
             f"rounds/lane, patience {patience}) + judge"
@@ -410,7 +529,17 @@ def main() -> None:
     # A judge-skipped run auto-saves even without --save: the whole point of the
     # fallback is not to lose the work, so the findings always land on disk.
     if save or judge_skipped:
-        path = _save_run(findings, target, len(codebase), agent, lang, trim)
+        path = _save_run(
+            findings,
+            target,
+            len(codebase),
+            agent,
+            lang,
+            trim,
+            codebase_sha256,
+            lanes=lanes,
+            rejudged_from=rejudge,
+        )
         if judge_skipped and not save:
             print(
                 f"\n[auto-saved {len(findings)} un-reconciled finding(s) to {path} "
