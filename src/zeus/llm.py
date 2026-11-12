@@ -54,10 +54,40 @@ ROLE_MODELS = {
     }.items()
 }
 
+# The CLI's --effort levels. Effort sets how much the model thinks, which is
+# most of a call's output tokens: on raydium cp-swap the Haiku calls emitted
+# ~47k output tokens each (vs ~4k for Sonnet), mostly thinking.
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+# Effort per role. The cheap roles run at "low": context is a summary, and
+# follow-up rounds are the low-yield ones whose extra noise the judge filters.
+# hunter and judge pass no --effort at all, so they keep the CLI's default -
+# their recall and precision decide the run. Override any role with
+# ZEUS_EFFORT_<ROLE>, e.g. ZEUS_EFFORT_FOLLOWUP=medium; set it to "" to drop the
+# flag and use the CLI default.
+ROLE_EFFORTS = {
+    role: os.environ.get(f"ZEUS_EFFORT_{role.upper()}", default)
+    for role, default in {
+        "context": "low",
+        "hunter": "",
+        "followup": "low",
+        "judge": "",
+    }.items()
+}
+for _role, _effort in ROLE_EFFORTS.items():
+    if _effort and _effort not in EFFORT_LEVELS:
+        raise ValueError(
+            f"ZEUS_EFFORT_{_role.upper()}={_effort!r} is not an effort level. "
+            f"Use one of {', '.join(EFFORT_LEVELS)}, or empty for the CLI default."
+        )
+
 
 def describe_routing() -> str:
-    """One line naming the model behind each role, for the run banner."""
-    return ", ".join(f"{role}={model}" for role, model in ROLE_MODELS.items())
+    """One line naming the model (and effort, if set) behind each role."""
+    return ", ".join(
+        f"{role}={model}" + (f"@{ROLE_EFFORTS[role]}" if ROLE_EFFORTS[role] else "")
+        for role, model in ROLE_MODELS.items()
+    )
 
 
 # The CLI binary. Normally just "claude" on your PATH; override with ZEUS_CLAUDE
@@ -278,6 +308,8 @@ def complete(
     #                       so the model behaves like the plain auditor we want,
     #                       not a coding agent with tools. The user message goes
     #                       in on stdin, which keeps big codebases off argv.
+    # --effort           : only when the role sets one (see ROLE_EFFORTS);
+    #                       otherwise the CLI's default applies.
     cmd = [
         CLAUDE_BIN,
         "--print",
@@ -288,6 +320,8 @@ def complete(
         "--system-prompt",
         system_prompt,
     ]
+    if ROLE_EFFORTS[role]:
+        cmd += ["--effort", ROLE_EFFORTS[role]]
 
     try:
         proc = subprocess.run(

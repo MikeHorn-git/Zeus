@@ -206,6 +206,7 @@ def _save_run(
             "agent": agent,
             "backend": "claude-code-cli",
             "models": dict(llm.ROLE_MODELS),
+            "efforts": dict(llm.ROLE_EFFORTS),
             "prompt_caching": llm.PROMPT_CACHING,
         },
         "findings": [f.model_dump() for f in findings],
