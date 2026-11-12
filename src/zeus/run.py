@@ -9,6 +9,7 @@
     python -m zeus.run --rust --specialists         # Module 3: context + fan-out (10 rounds/lane) + judge
     python -m zeus.run --rust --specialists 5       # Module 3: same, N rounds per lane
     python -m zeus.run --rust --specialists --patience 0  # never stop a lane early
+    python -m zeus.run --rust --specialists --no-trim     # send tests/comments too
 
 Every loop (--loop and each --specialists lane) stops early once --patience
 rounds in a row (default 2) find nothing new; --patience 0 always runs the full
@@ -79,7 +80,7 @@ _DEFAULT_PATIENCE = 2
 
 def _parse_args(
     argv: list[str],
-) -> tuple[Path, str | None, bool, bool, int | None, int | None, int, bool]:
+) -> tuple[Path, str | None, bool, bool, int | None, int | None, int, bool, bool]:
     """Parse the CLI's tiny surface: an optional target path, the required
     language flag, plus Module 2's and Module 3's opt-in flags.
 
@@ -93,9 +94,10 @@ def _parse_args(
 
     Returns:
         (target, lang, lang_conflict, use_context, loop_rounds,
-        specialist_rounds, patience, save). patience is the early-stop
+        specialist_rounds, patience, trim, save). patience is the early-stop
         patience for every loop (--patience N, default _DEFAULT_PATIENCE;
-        0 disables early stopping). lang is the canonical language ("solidity" or
+        0 disables early stopping). trim is False if --no-trim was passed
+        (send test code, plain comments and blank lines too). lang is the canonical language ("solidity" or
         "rust") or None if no language flag was passed; lang_conflict is True if
         both languages were requested. loop_rounds is None unless --loop was
         passed, in which case it is the round count (default
@@ -113,6 +115,7 @@ def _parse_args(
     loop_rounds: int | None = None
     specialist_rounds: int | None = None
     patience = _DEFAULT_PATIENCE
+    trim = True
     save = False
 
     def _choose_lang(chosen: str) -> None:
@@ -132,6 +135,8 @@ def _parse_args(
             use_context = True
         elif arg == "--save":
             save = True
+        elif arg == "--no-trim":
+            trim = False
         elif arg == "--loop":
             loop_rounds = _DEFAULT_LOOP_ROUNDS
             # An optional following integer sets the round count: `--loop 3`.
@@ -169,6 +174,7 @@ def _parse_args(
         loop_rounds,
         specialist_rounds,
         patience,
+        trim,
         save,
     )
 
@@ -185,7 +191,12 @@ def _print_finding(index: int, finding: Finding) -> None:
 
 
 def _save_run(
-    findings: list[Finding], target: Path, codebase_chars: int, agent: str, lang: str
+    findings: list[Finding],
+    target: Path,
+    codebase_chars: int,
+    agent: str,
+    lang: str,
+    trim: bool,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -208,6 +219,7 @@ def _save_run(
             "models": dict(llm.ROLE_MODELS),
             "efforts": dict(llm.ROLE_EFFORTS),
             "prompt_caching": llm.PROMPT_CACHING,
+            "trimmed": trim,
         },
         "findings": [f.model_dump() for f in findings],
     }
@@ -245,6 +257,7 @@ def main() -> None:
         loop_rounds,
         specialist_rounds,
         patience,
+        trim,
         save,
     ) = _parse_args(sys.argv[1:])
 
@@ -271,8 +284,11 @@ def main() -> None:
 
     caching = "on" if llm.PROMPT_CACHING else "off"
     print(f"Models: {llm.describe_routing()} (prompt caching {caching})")
-    print(f"Loading {lang} codebase from: {target}")
-    codebase = load_codebase(str(target), lang)
+    trimming = (
+        "trimming test code, plain comments, blank lines" if trim else "untrimmed"
+    )
+    print(f"Loading {lang} codebase from: {target} ({trimming})")
+    codebase = load_codebase(str(target), lang, trim=trim)
 
     # --loop and --specialists both imply a context pass too (find_bugs_loop
     # and the specialist fan-out both always reason over invariants, same as
@@ -388,7 +404,7 @@ def main() -> None:
     # A judge-skipped run auto-saves even without --save: the whole point of the
     # fallback is not to lose the work, so the findings always land on disk.
     if save or judge_skipped:
-        path = _save_run(findings, target, len(codebase), agent, lang)
+        path = _save_run(findings, target, len(codebase), agent, lang, trim)
         if judge_skipped and not save:
             print(
                 f"\n[auto-saved {len(findings)} un-reconciled finding(s) to {path} "
