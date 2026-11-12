@@ -62,12 +62,17 @@ from .specialists import specialists_for
 # Any .env is already loaded by the package import (see zeus/__init__.py); zeus
 # needs no API key, so there is nothing required to load here.
 
+# The repo root: this file is <repo>/src/zeus/run.py. (Before the move to a
+# src/ layout it was two levels up, so parent.parent pointed into src/.)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # Default scan target: the SecondSwap contracts that ship with the course.
 # Resolved relative to the repo root so it works from anywhere.
-DEFAULT_TARGET = Path(__file__).resolve().parent.parent / "target" / "src"
+DEFAULT_TARGET = _REPO_ROOT / "target" / "src"
 
-# Where --save writes, next to the course's shipped example runs.
-RUNS_DIR = Path(__file__).resolve().parent.parent / "target" / "runs"
+# Where --save writes, next to the course's shipped example runs. target/ is
+# gitignored, so saved runs never end up in a commit.
+RUNS_DIR = _REPO_ROOT / "target" / "runs"
 
 # Order severities worst-first when we print.
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
