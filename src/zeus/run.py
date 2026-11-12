@@ -207,6 +207,12 @@ def _save_run(
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     path = RUNS_DIR / f"run-{stamp}.json"
+    # Two saves in the same second would otherwise share a name, and the
+    # second would silently overwrite the first.
+    n = 1
+    while path.exists():
+        path = RUNS_DIR / f"run-{stamp}-{n}.json"
+        n += 1
 
     payload = {
         "_meta": {
