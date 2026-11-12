@@ -54,3 +54,33 @@ class Finding(BaseModel):
     exploit_steps: list[str] = Field(
         description="Concrete, ordered steps to trigger the bug."
     )
+
+
+# Triage's own ladder: one step below "low" for things worth knowing but not
+# worth a bounty (e.g. impact only on an outside consumer of an oracle).
+TriageSeverity = Literal["critical", "high", "medium", "low", "informational"]
+
+
+class TriageVerdict(BaseModel):
+    """Whether one judged finding is worth reporting to a bug bounty program.
+
+    The judge already decided the finding is real; triage decides whether it
+    pays. Validates what triage.py's JSON template asks for - keep in sync.
+    """
+
+    verdict: Literal["REPORT", "DOWNGRADE", "DROP"] = Field(
+        description="REPORT as-is, DOWNGRADE (real but less severe), or DROP."
+    )
+
+    severity: TriageSeverity = Field(
+        description="The severity a bounty program would assign."
+    )
+
+    trigger: str = Field(
+        description="Who can trigger it, e.g. 'any user' or 'admin only'."
+    )
+
+    reason: str = Field(
+        description="The deciding fact, citing the file:line that shows it, "
+        "and the matching listed impact when program rules list impacts."
+    )

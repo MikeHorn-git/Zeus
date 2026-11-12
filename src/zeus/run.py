@@ -11,11 +11,18 @@
     python -m zeus.run --rust --specialists --patience 0  # never stop a lane early
     python -m zeus.run --rust --specialists --no-trim     # send tests/comments too
     ZEUS_MODEL_JUDGE=fable python -m zeus.run --rejudge target/runs/run-X.json
+    python -m zeus.run --triage target/runs/run-X.json --scope rules.md
 
 --save on a --specialists run also stores each lane's findings from before the
 judge. --rejudge reloads them (with the same target, language and trimming)
 and runs only the judge, so two judge models can be compared on exactly the
 same input; add --save to keep the new verdict.
+
+After every judge (--specialists, --rejudge), a triage pass decides which
+findings a bug bounty would pay for: REPORT, DOWNGRADE or DROP, with the
+deciding file:line (zeus/triage.py). --no-triage skips it. --triage RUN.json
+re-runs only triage on a saved run's judged findings; --scope FILE passes a
+program's own rules (e.g. its out-of-scope list), which override the defaults.
 
 Every loop (--loop and each --specialists lane) stops early once --patience
 rounds in a row (default 2) find nothing new; --patience 0 always runs the full
@@ -47,6 +54,7 @@ findings into one final list with an LLM judge (`zeus/judge.py`'s
 import hashlib
 import json
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -56,8 +64,9 @@ from .codebase import load_codebase
 from .context import build_context
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
-from .schema import Finding
+from .schema import Finding, TriageVerdict
 from .specialists import specialists_for
+from .triage import triage_findings
 
 # Any .env is already loaded by the package import (see zeus/__init__.py); zeus
 # needs no API key, so there is nothing required to load here.
@@ -77,6 +86,10 @@ RUNS_DIR = _REPO_ROOT / "target" / "runs"
 # Order severities worst-first when we print.
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
+# With triage: worth-reporting first, then by the severity triage assigned.
+_VERDICT_RANK = {"REPORT": 0, "DOWNGRADE": 1, "DROP": 2}
+_TRIAGE_SEVERITY_RANK = {**_SEVERITY_RANK, "informational": 4}
+
 # Default round count for --loop when no number follows it. Matches the
 # 5-round sequences Module 2 measured in zeus/agent.py's find_bugs_loop.
 _DEFAULT_LOOP_ROUNDS = 5
@@ -90,11 +103,46 @@ _DEFAULT_SPECIALIST_ROUNDS = 10
 _DEFAULT_PATIENCE = 2
 
 
-def _parse_args(
-    argv: list[str],
-) -> tuple[
-    Path, str | None, bool, bool, int | None, int | None, int, bool, Path | None, bool
-]:
+@dataclass
+class _Args:
+    """The parsed command line. Fields, not a tuple, so adding a flag can't
+    shift every other value one position over.
+
+    lang is the canonical language ("solidity" or "rust") or None if no
+    language flag was passed; lang_conflict is True if both were requested.
+    loop_rounds / specialist_rounds are None unless --loop / --specialists
+    was passed, in which case they hold the round count (defaults
+    _DEFAULT_LOOP_ROUNDS / _DEFAULT_SPECIALIST_ROUNDS); both imply context.
+    patience is the early-stop patience for every loop (0 disables it). trim
+    is False with --no-trim. rejudge / triage_run are the saved run files
+    given to --rejudge / --triage. rules_file is the --scope program-rules
+    file. no_triage skips the triage step. save writes the run to target/runs/.
+    """
+
+    target: Path = DEFAULT_TARGET
+    lang: str | None = None
+    lang_conflict: bool = False
+    use_context: bool = False
+    loop_rounds: int | None = None
+    specialist_rounds: int | None = None
+    patience: int = _DEFAULT_PATIENCE
+    trim: bool = True
+    rejudge: Path | None = None
+    triage_run: Path | None = None
+    rules_file: Path | None = None
+    no_triage: bool = False
+    save: bool = False
+
+
+def _path_value(argv: list[str], i: int, flag: str, example: str) -> Path:
+    """The path argument after `flag` at argv[i], or exit with a usage hint."""
+    if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+        return Path(argv[i + 1])
+    print(f"error: {flag} needs a file, e.g. {flag} {example}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _parse_args(argv: list[str]) -> _Args:
     """Parse the CLI's tiny surface: an optional target path, the required
     language flag, plus Module 2's and Module 3's opt-in flags.
 
@@ -104,41 +152,15 @@ def _parse_args(
     The language flag (--solidity or --rust) is required and mutually
     exclusive: it decides which files load_codebase reads AND which specialists
     fan out, so exactly one language runs per invocation. main() enforces
-    presence and exclusivity.
-
-    Returns:
-        (target, lang, lang_conflict, use_context, loop_rounds,
-        specialist_rounds, patience, trim, rejudge, save). rejudge is the
-        saved run file passed to --rejudge, or None. patience is the early-stop
-        patience for every loop (--patience N, default _DEFAULT_PATIENCE;
-        0 disables early stopping). trim is False if --no-trim was passed
-        (send test code, plain comments and blank lines too). lang is the canonical language ("solidity" or
-        "rust") or None if no language flag was passed; lang_conflict is True if
-        both languages were requested. loop_rounds is None unless --loop was
-        passed, in which case it is the round count (default
-        _DEFAULT_LOOP_ROUNDS). --loop implies context, same as find_bugs_loop's
-        own signature requires. specialist_rounds is None unless --specialists
-        was passed, in which case it is the per-lane round count (default
-        _DEFAULT_SPECIALIST_ROUNDS); it implies context too, same reasoning.
-        save is True if --save was passed, which writes the findings to
-        target/runs/ as JSON (see _save_run).
+    presence and exclusivity. See _Args for what each field means.
     """
-    target = DEFAULT_TARGET
-    lang: str | None = None
-    lang_conflict = False
-    use_context = False
-    loop_rounds: int | None = None
-    specialist_rounds: int | None = None
-    patience = _DEFAULT_PATIENCE
-    trim = True
-    rejudge: Path | None = None
-    save = False
+    args = _Args()
+    run_example = "target/runs/run-20261112T101500Z.json"
 
     def _choose_lang(chosen: str) -> None:
-        nonlocal lang, lang_conflict
-        if lang is not None and lang != chosen:
-            lang_conflict = True
-        lang = chosen
+        if args.lang is not None and args.lang != chosen:
+            args.lang_conflict = True
+        args.lang = chosen
 
     i = 0
     while i < len(argv):
@@ -148,34 +170,34 @@ def _parse_args(
         elif arg == "--rust":
             _choose_lang("rust")
         elif arg == "--context":
-            use_context = True
+            args.use_context = True
         elif arg == "--save":
-            save = True
+            args.save = True
         elif arg == "--no-trim":
-            trim = False
+            args.trim = False
+        elif arg == "--no-triage":
+            args.no_triage = True
         elif arg == "--rejudge":
-            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
-                i += 1
-                rejudge = Path(argv[i])
-            else:
-                print(
-                    "error: --rejudge needs a saved run file, e.g. "
-                    "--rejudge target/runs/run-20261112T101500Z.json",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
+            args.rejudge = _path_value(argv, i, arg, run_example)
+            i += 1
+        elif arg == "--triage":
+            args.triage_run = _path_value(argv, i, arg, run_example)
+            i += 1
+        elif arg == "--scope":
+            args.rules_file = _path_value(argv, i, arg, "rules.md")
+            i += 1
         elif arg == "--loop":
-            loop_rounds = _DEFAULT_LOOP_ROUNDS
+            args.loop_rounds = _DEFAULT_LOOP_ROUNDS
             # An optional following integer sets the round count: `--loop 3`.
             if i + 1 < len(argv) and argv[i + 1].isdigit():
                 i += 1
-                loop_rounds = int(argv[i])
+                args.loop_rounds = int(argv[i])
         elif arg == "--patience":
             # Unlike --loop/--specialists the number is required: a bare
             # --patience has no sensible meaning.
             if i + 1 < len(argv) and argv[i + 1].isdigit():
                 i += 1
-                patience = int(argv[i])
+                args.patience = int(argv[i])
             else:
                 print(
                     "error: --patience needs a number, e.g. --patience 2 "
@@ -184,32 +206,30 @@ def _parse_args(
                 )
                 sys.exit(2)
         elif arg == "--specialists":
-            specialist_rounds = _DEFAULT_SPECIALIST_ROUNDS
+            args.specialist_rounds = _DEFAULT_SPECIALIST_ROUNDS
             # Same optional-integer shape as --loop: `--specialists 5`.
             if i + 1 < len(argv) and argv[i + 1].isdigit():
                 i += 1
-                specialist_rounds = int(argv[i])
+                args.specialist_rounds = int(argv[i])
         else:
-            target = Path(arg)
+            args.target = Path(arg)
         i += 1
 
-    return (
-        target,
-        lang,
-        lang_conflict,
-        use_context,
-        loop_rounds,
-        specialist_rounds,
-        patience,
-        trim,
-        rejudge,
-        save,
-    )
+    return args
 
 
-def _print_finding(index: int, finding: Finding) -> None:
-    """Pretty-print one finding as a readable block."""
+def _print_finding(
+    index: int, finding: Finding, verdict: TriageVerdict | None = None
+) -> None:
+    """Pretty-print one finding as a readable block, with its triage verdict
+    on top when triage ran."""
     print(f"\n[{index}] {finding.severity.upper()}  —  {finding.title}")
+    if verdict is not None:
+        print(
+            f"    triage:   {verdict.verdict} ({verdict.severity}) — "
+            f"trigger: {verdict.trigger}"
+        )
+        print(f"    why:      {verdict.reason}")
     print(f"    location: {finding.location}")
     print(f"    what:     {finding.description}")
     print(f"    impact:   {finding.impact}")
@@ -228,6 +248,9 @@ def _save_run(
     codebase_sha256: str,
     lanes: dict[str, list[Finding]] | None = None,
     rejudged_from: Path | None = None,
+    triage: list[TriageVerdict | None] | None = None,
+    rules_file: Path | None = None,
+    triaged_from: Path | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -236,6 +259,8 @@ def _save_run(
     findings from BEFORE the judge, saved under "lanes" so --rejudge can run
     another judge over exactly the same input. codebase_sha256 fingerprints
     the exact blob the judge saw, so a re-judge can tell if the code changed.
+    When triage ran, "triage" holds one verdict per finding, in the same order
+    as "findings" (null where triage gave none).
 
     The filename is timestamped so it never clobbers run-1.json..run-4.json.
     Returns the path written, so the caller can print it.
@@ -267,10 +292,16 @@ def _save_run(
     }
     if rejudged_from is not None:
         meta["rejudged_from"] = str(rejudged_from)
+    if triaged_from is not None:
+        meta["triaged_from"] = str(triaged_from)
+    if triage is not None:
+        meta["triage_rules"] = str(rules_file) if rules_file else None
     payload: dict = {
         "_meta": meta,
         "findings": [f.model_dump() for f in findings],
     }
+    if triage is not None:
+        payload["triage"] = [v.model_dump() if v else None for v in triage]
     if lanes is not None:
         payload["lanes"] = {
             key: [f.model_dump() for f in lane] for key, lane in lanes.items()
@@ -279,30 +310,36 @@ def _save_run(
     return path
 
 
-def _load_saved_lanes(path: Path) -> tuple[dict, dict[str, list[Finding]]]:
-    """Read a saved run's _meta and its pre-judge lane findings, for --rejudge.
+def _load_run(
+    path: Path, need_lanes: bool
+) -> tuple[dict, dict[str, list[Finding]] | None, list[Finding]]:
+    """Read a saved run: its _meta, pre-judge lanes (None if absent) and judged
+    findings - for --rejudge (which needs the lanes) and --triage.
 
-    Exits with a one-line error (not a traceback) if the file is missing or
-    has no saved lanes - only --specialists runs saved after lanes were added
-    to the format carry them.
+    Exits with a one-line error (not a traceback) if the file is unreadable,
+    or has no saved lanes when they are needed - only --specialists runs made
+    with --save (or auto-saved after a usage limit) carry them.
     """
     try:
         payload = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as err:
         print(f"error: cannot read run file {path}: {err}", file=sys.stderr)
         sys.exit(2)
-    if "lanes" not in payload:
+    if need_lanes and "lanes" not in payload:
         print(
             f"error: {path} has no saved lane findings. Only --specialists runs "
             "made with --save (or auto-saved after a usage limit) carry them.",
             file=sys.stderr,
         )
         sys.exit(2)
-    lanes = {
-        key: [Finding(**item) for item in items]
-        for key, items in payload["lanes"].items()
-    }
-    return payload["_meta"], lanes
+    lanes = None
+    if "lanes" in payload:
+        lanes = {
+            key: [Finding(**item) for item in items]
+            for key, items in payload["lanes"].items()
+        }
+    findings = [Finding(**item) for item in payload.get("findings", [])]
+    return payload["_meta"], lanes, findings
 
 
 def _dedup(findings: list[Finding]) -> list[Finding]:
@@ -327,36 +364,45 @@ def _dedup(findings: list[Finding]) -> list[Finding]:
 
 
 def main() -> None:
-    (
-        target,
-        lang,
-        lang_conflict,
-        use_context,
-        loop_rounds,
-        specialist_rounds,
-        patience,
-        trim,
-        rejudge,
-        save,
-    ) = _parse_args(sys.argv[1:])
+    args = _parse_args(sys.argv[1:])
+    target, lang, trim = args.target, args.lang, args.trim
+    use_context, loop_rounds = args.use_context, args.loop_rounds
+    specialist_rounds, patience = args.specialist_rounds, args.patience
+    rejudge, triage_run, save = args.rejudge, args.triage_run, args.save
 
-    # --rejudge runs only the judge, over the lane findings a previous run
-    # saved. Target, language and trimming come from that run, so the judge
-    # sees the same code the original judge saw.
+    # --rejudge (re-run only the judge, over a saved run's lanes) and --triage
+    # (re-run only triage, over a saved run's judged findings) both start from
+    # a saved run. Target, language and trimming come from that run, so the
+    # model sees the same code the original run saw.
     saved_meta: dict = {}
-    saved_lanes: dict[str, list[Finding]] = {}
-    if rejudge is not None:
+    saved_lanes: dict[str, list[Finding]] | None = None
+    saved_findings: list[Finding] = []
+    source_run = rejudge or triage_run
+    if rejudge is not None and triage_run is not None:
+        print(
+            "error: pick one of --rejudge or --triage (a re-judge is triaged "
+            "anyway, unless you pass --no-triage).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if triage_run is not None and args.no_triage:
+        print("error: --triage and --no-triage contradict each other.", file=sys.stderr)
+        sys.exit(2)
+    if source_run is not None:
+        flag = "--rejudge" if rejudge is not None else "--triage"
         if specialist_rounds is not None or loop_rounds is not None or use_context:
             print(
-                "error: --rejudge only re-runs the judge; drop --specialists, "
+                f"error: {flag} works on a saved run; drop --specialists, "
                 "--loop and --context.",
                 file=sys.stderr,
             )
             sys.exit(2)
-        saved_meta, saved_lanes = _load_saved_lanes(rejudge)
+        saved_meta, saved_lanes, saved_findings = _load_run(
+            source_run, need_lanes=rejudge is not None
+        )
         if lang is not None and lang != saved_meta["lang"]:
             print(
-                f"error: {rejudge} is a {saved_meta['lang']} run; drop --{lang}.",
+                f"error: {source_run} is a {saved_meta['lang']} run; drop --{lang}.",
                 file=sys.stderr,
             )
             sys.exit(2)
@@ -364,9 +410,19 @@ def main() -> None:
         target = Path(saved_meta["target"])
         trim = saved_meta.get("trimmed", True)
 
+    # --scope FILE: a bounty program's rules (e.g. its out-of-scope list), read
+    # once and handed to triage verbatim.
+    rules: str | None = None
+    if args.rules_file is not None:
+        try:
+            rules = args.rules_file.read_text(encoding="utf-8")
+        except OSError as err:
+            print(f"error: cannot read --scope file: {err}", file=sys.stderr)
+            sys.exit(2)
+
     # The language flag is required and exclusive: it picks both the files to
     # load and the specialists to run, so a run is always exactly one language.
-    if lang_conflict:
+    if args.lang_conflict:
         print(
             "error: choose only one language — pass --solidity OR --rust, not both.",
             file=sys.stderr,
@@ -393,10 +449,10 @@ def main() -> None:
     print(f"Loading {lang} codebase from: {target} ({trimming})")
     codebase = load_codebase(str(target), lang, trim=trim)
     codebase_sha256 = hashlib.sha256(codebase.encode("utf-8")).hexdigest()
-    if rejudge is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
+    if source_run is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
         print(
             "warning: the code under the target changed since that run, so this "
-            "judge sees different code than the original judge did."
+            "pass sees different code than the original run did."
         )
 
     # --loop and --specialists both imply a context pass too (find_bugs_loop
@@ -425,6 +481,16 @@ def main() -> None:
                 f"{saved_meta.get('models', {}).get('judge', 'unknown')})...\n"
             )
             findings = judge_findings(lanes, codebase)
+        elif triage_run is not None:
+            # No hunting, no judging: triage below runs on the judged findings
+            # the saved run already has. Its lanes (if any) are carried over,
+            # so the triaged run can still be re-judged.
+            findings, lanes = saved_findings, saved_lanes
+            print(f"Loaded {len(codebase):,} chars.")
+            print(
+                f"Triaging the {len(findings)} judged finding(s) saved in "
+                f"{triage_run}...\n"
+            )
         elif specialist_rounds is not None:
             print(f"Loaded {len(codebase):,} chars.")
             print("Building protocol context (Module 2's build_context)...")
@@ -503,7 +569,9 @@ def main() -> None:
         sys.exit(1)
 
     # A label for the saved run's _meta, mirroring the mode that produced it.
-    if rejudge is not None:
+    if triage_run is not None:
+        agent = f"zeus.triage.triage_findings (triage of {triage_run.name})"
+    elif rejudge is not None:
         agent = f"zeus.judge.judge_findings (re-judge of {rejudge.name})"
     elif specialist_rounds is not None:
         agent = (
@@ -522,12 +590,56 @@ def main() -> None:
     # Sort worst-first so the scariest thing is at the top.
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
 
+    # Triage: after the judge (real or not?) comes "would a bounty pay for
+    # it?". It runs wherever a judge ran - --specialists, --rejudge - and is
+    # the whole point of --triage. Not after a skipped judge: raw pooled lane
+    # findings aren't worth a whole-codebase call until they're reconciled.
+    verdicts: list[TriageVerdict | None] | None = None
+    triage_on = not args.no_triage and not judge_skipped
+    if (
+        triage_on
+        and findings
+        and (specialist_rounds is not None or source_run is not None)
+    ):
+        print(
+            f"Triaging {len(findings)} finding(s) for bounty-worthiness "
+            f"(triage={llm.ROLE_MODELS['triage']}"
+            f"{', program rules: ' + str(args.rules_file) if rules else ''})...\n"
+        )
+        try:
+            verdicts = triage_findings(findings, codebase, rules)
+        except llm.UsageLimitError as err:
+            print(f"[usage limit hit at triage — showing findings untriaged] {err}\n")
+        if verdicts is not None:
+            agent += " + triage" if triage_run is None else ""
+            # REPORT first, then DOWNGRADE, then DROP, untriaged last; within
+            # each, by the severity triage assigned.
+            pairs = sorted(
+                zip(findings, verdicts, strict=True),
+                key=lambda p: (
+                    _VERDICT_RANK[p[1].verdict] if p[1] else len(_VERDICT_RANK),
+                    _TRIAGE_SEVERITY_RANK[p[1].severity] if p[1] else 99,
+                ),
+            )
+            findings = [f for f, _ in pairs]
+            verdicts = [v for _, v in pairs]
+
     if not findings:
         print("No findings returned.")
     else:
         print(f"=== {len(findings)} finding(s) ===")
+        if verdicts is not None:
+            counts = {name: 0 for name in _VERDICT_RANK}
+            for v in verdicts:
+                if v is not None:
+                    counts[v.verdict] += 1
+            untriaged = sum(v is None for v in verdicts)
+            summary = ", ".join(f"{n} {name}" for name, n in counts.items())
+            print(
+                f"triage: {summary}" + (f", {untriaged} untriaged" if untriaged else "")
+            )
         for i, finding in enumerate(findings, start=1):
-            _print_finding(i, finding)
+            _print_finding(i, finding, verdicts[i - 1] if verdicts else None)
 
     # --save writes the findings (even an empty list) to target/runs/ so you can
     # score your own run against target/GROUND_TRUTH.md, as Step 3 describes.
@@ -544,6 +656,9 @@ def main() -> None:
             codebase_sha256,
             lanes=lanes,
             rejudged_from=rejudge,
+            triage=verdicts,
+            rules_file=args.rules_file,
+            triaged_from=triage_run,
         )
         if judge_skipped and not save:
             print(
