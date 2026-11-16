@@ -307,6 +307,8 @@ def _save_run(
         "prompt_caching": llm.PROMPT_CACHING,
         "trimmed": trim,
         "judge_codebase": "full" if full_judge else "files the findings are about",
+        # What this run's model calls cost, overall and per pipeline stage.
+        "usage": {"totals": llm.usage_summary(), "by_role": llm.usage_by_role()},
     }
     if rejudged_from is not None:
         meta["rejudged_from"] = str(rejudged_from)

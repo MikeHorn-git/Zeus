@@ -206,11 +206,12 @@ def reset_usage() -> None:
         _USAGE_LOG.clear()
 
 
-def _record_usage(envelope: dict, model: str) -> None:
+def _record_usage(envelope: dict, model: str, role: str) -> None:
     """Pull the usage block out of one CLI envelope and remember it."""
     usage = envelope.get("usage") or {}
     entry = {field: int(usage.get(field, 0) or 0) for field in _TOKEN_FIELDS}
     entry["model"] = model
+    entry["role"] = role
     # The concrete model id(s) the alias resolved to, from the envelope's
     # modelUsage keys - shows e.g. which Haiku "haiku" actually ran.
     entry["resolved"] = sorted(envelope.get("modelUsage") or {})
@@ -227,6 +228,38 @@ def usage_summary() -> dict:
     totals["cost_usd"] = sum(e["cost_usd"] for e in entries)
     totals["calls"] = len(entries)
     return totals
+
+
+def usage_by_role() -> dict[str, dict]:
+    """Per-role totals, in ROLE_MODELS order, for roles that made calls.
+
+    "input" counts every input token the role sent - fresh, cache writes and
+    cache reads - so roles compare by how much they read, whatever caching
+    did. "models" lists the model(s) the role actually ran on.
+    """
+    with _USAGE_LOCK:
+        entries = list(_USAGE_LOG)
+    by_role: dict[str, dict] = {}
+    for e in entries:
+        r = by_role.setdefault(
+            e["role"],
+            {"calls": 0, "input": 0, "output": 0, "cost_usd": 0.0, "models": set()},
+        )
+        r["calls"] += 1
+        r["input"] += (
+            e["input_tokens"]
+            + e["cache_creation_input_tokens"]
+            + e["cache_read_input_tokens"]
+        )
+        r["output"] += e["output_tokens"]
+        r["cost_usd"] += e["cost_usd"]
+        r["models"].add(e["model"])
+    order = [*ROLE_MODELS, *sorted(set(by_role) - set(ROLE_MODELS))]
+    return {
+        role: {**by_role[role], "models": sorted(by_role[role]["models"])}
+        for role in order
+        if role in by_role
+    }
 
 
 def format_usage() -> str:
@@ -265,6 +298,19 @@ def format_usage() -> str:
         lines.append(
             f"    {model}{resolved}: {m['calls']} call(s), "
             f"{m['output']:,} output, ${m['cost']:.4f}"
+        )
+
+    # Per-role split: which stage of the pipeline the tokens and cost went to
+    # (round-1 hunters vs follow-ups vs judge vs triage vs context), the
+    # number each optimization targets. Input per call shows prompt size.
+    lines.append("  by role:")
+    total_cost = t["cost_usd"] or 1.0
+    for role, r in usage_by_role().items():
+        lines.append(
+            f"    {role:9} {r['calls']:>2} call(s), {r['input']:>9,} input "
+            f"({r['input'] // r['calls']:,}/call), {r['output']:>8,} output, "
+            f"${r['cost_usd']:.4f} ({100 * r['cost_usd'] / total_cost:.0f}%) "
+            f"[{', '.join(r['models'])}]"
         )
     return "\n".join(lines)
 
@@ -374,7 +420,7 @@ def complete(
             f"The model reported an error: {envelope.get('result') or envelope}"
         )
 
-    _record_usage(envelope, model)
+    _record_usage(envelope, model, role)
     return envelope.get("result") or ""
 
 
