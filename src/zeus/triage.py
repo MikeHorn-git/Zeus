@@ -84,6 +84,11 @@ the finding as out of scope.
 3. Exclusions: if they exclude a class of issue (for example attacks that need \
 privileged access, or third-party oracle data), DROP findings in that class \
 and name the exclusion.
+4. Prohibited activities are not exclusions. A list of activities the program \
+prohibits ("Any denial of service attacks", "testing on mainnet", "phishing") \
+restricts how researchers may TEST; it does not exclude bugs of that kind. \
+Never DROP a finding because its class appears in such a list - only an \
+exclusion or a missing listed impact can do that.
 
 {rules}\
 """
