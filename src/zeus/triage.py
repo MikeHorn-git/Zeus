@@ -14,10 +14,10 @@ the program read this oracle?" can only be answered by searching everything.
 
 The prompt is built the way specialists.py builds its lenses: shared blocks
 (the three questions, the default rules, how to apply program rules, the
-output format) assembled by _build_user_prompt_template. Program rules
-(--scope FILE in run.py, e.g. a pasted Immunefi scope page) fill the {rules}
-slot verbatim and override the defaults: in-scope assets, the listed impact
-per severity, and exclusions.
+output format) assembled by _build_user_prompt_template. Program rules fill
+the {rules} slot and override the defaults: in-scope assets, the listed
+impact per severity, and exclusions. They come from the bounty program that
+--scope looks up for the target (see scope.py), rendered by scope.build_rules.
 """
 
 import json
@@ -68,7 +68,8 @@ claims: REPORT at the severity that impact deserves.
 - Otherwise DOWNGRADE to the severity the confirmed impact supports.\
 """
 
-# {rules} is a real str.format placeholder: the --scope text, or _NO_RULES.
+# {rules} is a real str.format placeholder: scope.build_rules(scope) for the
+# program given with --scope, or _NO_RULES.
 _PROGRAM_RULES = """\
 # Program rules
 When program rules are given below - often a bounty program's scope page - \
@@ -165,8 +166,9 @@ def triage_findings(
     Args:
         findings: the judge's final findings, in the order they will be shown.
         codebase: the same codebase blob the judge read.
-        rules: optional program rules (e.g. a pasted scope page), passed to
-            the model verbatim; they override the default rules.
+        rules: optional program rules (scope.build_rules of the --scope
+            program), passed to the model verbatim; they override the default
+            rules.
 
     Returns:
         One entry per finding, aligned with `findings`: its TriageVerdict, or

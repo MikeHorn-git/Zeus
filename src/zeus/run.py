@@ -11,7 +11,7 @@
     python -m zeus.run --rust --specialists --patience 0  # never stop a lane early
     python -m zeus.run --rust --specialists --no-trim     # send tests/comments too
     ZEUS_MODEL_JUDGE=fable python -m zeus.run --rejudge target/runs/run-X.json
-    python -m zeus.run --triage target/runs/run-X.json --scope rules.md
+    python -m zeus.run --triage target/runs/run-X.json --scope immunefi
 
 --save on a --specialists run also stores each lane's findings from before the
 judge. --rejudge reloads them (with the same target, language and trimming)
@@ -21,8 +21,11 @@ same input; add --save to keep the new verdict.
 After every judge (--specialists, --rejudge), a triage pass decides which
 findings a bug bounty would pay for: REPORT, DOWNGRADE or DROP, with the
 deciding file:line (zeus/triage.py). --no-triage skips it. --triage RUN.json
-re-runs only triage on a saved run's judged findings; --scope FILE passes a
-program's own rules (e.g. its out-of-scope list), which override the defaults.
+re-runs only triage on a saved run's judged findings. --scope PLATFORM (only
+"immunefi" for now) looks up the bounty program that lists the target -
+matched from its git remote and Solana program ids - and adds that program's
+assets, listed impacts and exclusions, which override the defaults;
+--scope immunefi:<slug> picks the program yourself (see zeus/scope.py).
 
 Every loop (--loop and each --specialists lane) stops early once --patience
 rounds in a row (default 2) find nothing new; --patience 0 always runs the full
@@ -53,6 +56,7 @@ findings into one final list with an LLM judge (`zeus/judge.py`'s
 
 import hashlib
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -65,6 +69,7 @@ from .context import build_context
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
 from .schema import Finding, TriageVerdict
+from .scope import Scope, ScopeError, build_rules, find_scope, parse_scope_ref
 from .specialists import specialists_for
 from .triage import triage_findings
 
@@ -115,8 +120,9 @@ class _Args:
     _DEFAULT_LOOP_ROUNDS / _DEFAULT_SPECIALIST_ROUNDS); both imply context.
     patience is the early-stop patience for every loop (0 disables it). trim
     is False with --no-trim. rejudge / triage_run are the saved run files
-    given to --rejudge / --triage. rules_file is the --scope program-rules
-    file. no_triage skips the triage step. save writes the run to target/runs/.
+    given to --rejudge / --triage. scope_ref is the --scope value: a platform
+    ("immunefi") or platform:slug (see zeus/scope.py). no_triage skips
+    the triage step. save writes the run to target/runs/.
     """
 
     target: Path = DEFAULT_TARGET
@@ -129,16 +135,16 @@ class _Args:
     trim: bool = True
     rejudge: Path | None = None
     triage_run: Path | None = None
-    rules_file: Path | None = None
+    scope_ref: str | None = None
     no_triage: bool = False
     save: bool = False
 
 
-def _path_value(argv: list[str], i: int, flag: str, example: str) -> Path:
-    """The path argument after `flag` at argv[i], or exit with a usage hint."""
+def _flag_value(argv: list[str], i: int, flag: str, example: str) -> str:
+    """The value after `flag` at argv[i], or exit with a usage hint."""
     if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
-        return Path(argv[i + 1])
-    print(f"error: {flag} needs a file, e.g. {flag} {example}", file=sys.stderr)
+        return argv[i + 1]
+    print(f"error: {flag} needs a value, e.g. {flag} {example}", file=sys.stderr)
     sys.exit(2)
 
 
@@ -178,13 +184,13 @@ def _parse_args(argv: list[str]) -> _Args:
         elif arg == "--no-triage":
             args.no_triage = True
         elif arg == "--rejudge":
-            args.rejudge = _path_value(argv, i, arg, run_example)
+            args.rejudge = Path(_flag_value(argv, i, arg, run_example))
             i += 1
         elif arg == "--triage":
-            args.triage_run = _path_value(argv, i, arg, run_example)
+            args.triage_run = Path(_flag_value(argv, i, arg, run_example))
             i += 1
         elif arg == "--scope":
-            args.rules_file = _path_value(argv, i, arg, "rules.md")
+            args.scope_ref = _flag_value(argv, i, arg, "immunefi")
             i += 1
         elif arg == "--loop":
             args.loop_rounds = _DEFAULT_LOOP_ROUNDS
@@ -249,7 +255,7 @@ def _save_run(
     lanes: dict[str, list[Finding]] | None = None,
     rejudged_from: Path | None = None,
     triage: list[TriageVerdict | None] | None = None,
-    rules_file: Path | None = None,
+    scope: Scope | None = None,
     triaged_from: Path | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
@@ -295,7 +301,16 @@ def _save_run(
     if triaged_from is not None:
         meta["triaged_from"] = str(triaged_from)
     if triage is not None:
-        meta["triage_rules"] = str(rules_file) if rules_file else None
+        meta["triage_scope"] = (
+            {
+                "platform": scope.platform,
+                "slug": scope.slug,
+                "url": scope.url,
+                "match": scope.match,
+            }
+            if scope
+            else None
+        )
     payload: dict = {
         "_meta": meta,
         "findings": [f.model_dump() for f in findings],
@@ -410,14 +425,21 @@ def main() -> None:
         target = Path(saved_meta["target"])
         trim = saved_meta.get("trimmed", True)
 
-    # --scope FILE: a bounty program's rules (e.g. its out-of-scope list), read
-    # once and handed to triage verbatim.
-    rules: str | None = None
-    if args.rules_file is not None:
+    # --scope PLATFORM[:slug]: checked now (platform name, a mode that triages)
+    # so a typo fails before anything runs; the lookup itself, which needs the
+    # target and the network, happens once the banner is printed below.
+    if args.scope_ref is not None:
         try:
-            rules = args.rules_file.read_text(encoding="utf-8")
-        except OSError as err:
-            print(f"error: cannot read --scope file: {err}", file=sys.stderr)
+            parse_scope_ref(args.scope_ref)
+        except ScopeError as err:
+            print(f"error: {err}", file=sys.stderr)
+            sys.exit(2)
+        if args.no_triage or (specialist_rounds is None and source_run is None):
+            print(
+                "error: --scope only applies to triage, which runs with "
+                "--specialists, --rejudge and --triage (not with --no-triage).",
+                file=sys.stderr,
+            )
             sys.exit(2)
 
     # The language flag is required and exclusive: it picks both the files to
@@ -443,12 +465,40 @@ def main() -> None:
 
     caching = "on" if llm.PROMPT_CACHING else "off"
     print(f"Models: {llm.describe_routing()} (prompt caching {caching})")
+
+    # Look the bounty program up before any model call, so a target with no
+    # matching program fails here rather than after a paid hunt.
+    rules: str | None = None
+    program_scope: Scope | None = None
+    if args.scope_ref is not None:
+        try:
+            program_scope = find_scope(args.scope_ref, target)
+        except ScopeError as err:
+            print(f"error: {err}", file=sys.stderr)
+            sys.exit(2)
+        rules = build_rules(program_scope)
+        print(
+            f"Scope: {program_scope.name} on {program_scope.platform} "
+            f"({program_scope.match}) — {program_scope.url}"
+        )
+
     trimming = (
         "trimming test code, plain comments, blank lines" if trim else "untrimmed"
     )
     print(f"Loading {lang} codebase from: {target} ({trimming})")
     codebase = load_codebase(str(target), lang, trim=trim)
     codebase_sha256 = hashlib.sha256(codebase.encode("utf-8")).hexdigest()
+    if program_scope is not None:
+        loaded = re.findall(r"^// FILE: (.+)$", codebase, re.MULTILINE)
+        covered = [program_scope.covers(f) for f in loaded]
+        if None not in covered:
+            unlisted = [f for f, c in zip(loaded, covered, strict=True) if not c]
+            shown = ", ".join(unlisted[:15]) + (", ..." if len(unlisted) > 15 else "")
+            print(
+                f"Scope: {len(loaded) - len(unlisted)}/{len(loaded)} loaded files are "
+                "listed in-scope assets"
+                + (f"; not listed: {shown}" if unlisted else "")
+            )
     if source_run is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
         print(
             "warning: the code under the target changed since that run, so this "
@@ -604,7 +654,7 @@ def main() -> None:
         print(
             f"Triaging {len(findings)} finding(s) for bounty-worthiness "
             f"(triage={llm.ROLE_MODELS['triage']}"
-            f"{', program rules: ' + str(args.rules_file) if rules else ''})...\n"
+            f"{', scope: ' + program_scope.name if program_scope else ''})...\n"
         )
         try:
             verdicts = triage_findings(findings, codebase, rules)
@@ -657,7 +707,7 @@ def main() -> None:
             lanes=lanes,
             rejudged_from=rejudge,
             triage=verdicts,
-            rules_file=args.rules_file,
+            scope=program_scope,
             triaged_from=triage_run,
         )
         if judge_skipped and not save:
