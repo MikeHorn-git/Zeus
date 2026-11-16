@@ -35,6 +35,7 @@ about - and the job: merge and verify, not discover from scratch.
 from pydantic import ValidationError
 
 from . import llm
+from .codebase import files_for_findings, select_files, split_files
 from .orchestrator import GENERAL_HUNTER_KEY
 from .schema import Finding
 from .specialists import SPECIALISTS
@@ -48,7 +49,7 @@ boundaries, arithmetic, staleness, edge cases, Solana/Anchor account model), \
 plus one generalist who read \
 the whole codebase broadly without a specific lens. Your job is to take \
 their pooled findings and produce the one final list that would go in the \
-report - and unlike them, you have the codebase in front of you too. Use it: \
+report - and unlike them, you have the code in front of you too. Use it: \
 an auditor can write a confident, well-formed finding that is simply wrong \
 about what this specific code does. Reading the cited location yourself is \
 the only way to catch that.
@@ -101,9 +102,10 @@ the code directly contradicts the finding's central claim - the pattern it \
 describes isn't there, or a precondition it assumes false is actually true - \
 drop it, no matter how confident or well-formatted the report reads. But if a \
 finding's exploitability depends on something these files neither confirm \
-nor contradict (deployment specifics, off-chain behavior), that is ordinary \
-uncertainty, not disqualifying - keep it, the same way a human auditor would \
-flag it as worth checking rather than dismiss it unread.
+nor contradict (deployment specifics, off-chain behavior, code in a file not \
+included below), that is ordinary uncertainty, not disqualifying - keep it, \
+the same way a human auditor would flag it as worth checking rather than \
+dismiss it unread.
 7. ONE NAMED EXCEPTION to rule 6: do not keep a finding that claims a generic \
 "unprotected" or "uninitialized upgradeable initializer permits takeover" - \
 importing `Initializable` and exposing a public `initialize()` with no \
@@ -175,8 +177,21 @@ return {{"findings": []}}.
 {pooled_findings}
 
 # Codebase
+{codebase_note}
+
 {codebase}
 """
+
+# What the judge is told about the code it gets: all of it, or only the files
+# the findings are about (see codebase.files_for_findings).
+_FULL_CODEBASE_NOTE = "The full audited codebase follows."
+_CITED_FILES_NOTE = (
+    "Only the {shown} of {total} files these findings are about follow: the "
+    "files they cite, and the files that define the functions and types they "
+    "name. A file that isn't shown is not evidence against a finding - if a "
+    "decision depends on it, treat that as ordinary uncertainty (rule 6) and "
+    "keep the finding."
+)
 
 # Look up a lane's display name by key, for formatting the pool below. Covers
 # the 6 specialist keys from SPECIALISTS plus the general hunter's key, which
@@ -216,7 +231,9 @@ def _format_pool(findings_by_specialist: dict[str, list[Finding]]) -> str:
 
 
 def judge_findings(
-    findings_by_specialist: dict[str, list[Finding]], codebase: str
+    findings_by_specialist: dict[str, list[Finding]],
+    codebase: str,
+    full_codebase: bool = False,
 ) -> list[Finding]:
     """Reconcile the pooled, lane-tagged findings into one final list.
 
@@ -225,10 +242,14 @@ def judge_findings(
             orchestrator.run_specialists_parallel — findings keyed by which
             lane reported them (the 6 specialist keys plus
             orchestrator.GENERAL_HUNTER_KEY).
-        codebase: the same concatenated .sol source every lane already read
-            (see codebase.load_codebase). The judge cross-checks each
-            finding's claim against this before keeping it - see the module
-            docstring for why that matters.
+        codebase: the same concatenated source every lane already read (see
+            codebase.load_codebase). The judge cross-checks each finding's
+            claim against it before keeping it - see the module docstring for
+            why that matters.
+        full_codebase: send the whole codebase. By default the judge gets
+            only the files the findings are about (codebase.files_for_findings)
+            - it verifies findings at their cited code, so the rest is input
+            tokens it doesn't read. If no file matches, it gets everything.
 
     Returns:
         A list of `Finding` objects: the pool merged, verified against the
@@ -239,9 +260,26 @@ def judge_findings(
     if not any(findings_by_specialist.values()):
         return []
 
+    code, note = codebase, _FULL_CODEBASE_NOTE
+    if not full_codebase:
+        texts = [
+            " ".join([f.location, f.description, f.impact, *f.exploit_steps])
+            for lane in findings_by_specialist.values()
+            for f in lane
+        ]
+        files = files_for_findings(codebase, texts)
+        total = len(split_files(codebase))
+        if files and len(files) < total:
+            code = select_files(codebase, files)
+            note = _CITED_FILES_NOTE.format(shown=len(files), total=total)
+            print(
+                f"[judge] reading the {len(files)}/{total} files the findings are "
+                f"about ({len(code):,} of {len(codebase):,} chars)"
+            )
+
     pooled_findings = _format_pool(findings_by_specialist)
     user_prompt = JUDGE_USER_PROMPT_TEMPLATE.format(
-        pooled_findings=pooled_findings, codebase=codebase
+        pooled_findings=pooled_findings, codebase_note=note, codebase=code
     )
 
     raw = llm.complete(JUDGE_SYSTEM_PROMPT, user_prompt, json_mode=True, role="judge")

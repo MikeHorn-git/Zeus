@@ -18,6 +18,11 @@ judge. --rejudge reloads them (with the same target, language and trimming)
 and runs only the judge, so two judge models can be compared on exactly the
 same input; add --save to keep the new verdict.
 
+In a --specialists run (with or without --save) the judge reads only the files
+the findings are about (the files they cite and the files defining the
+functions and types they name), not the whole codebase; --full-judge sends it
+everything. --rejudge always sends the whole codebase.
+
 After every judge (--specialists, --rejudge), a triage pass decides which
 findings a bug bounty would pay for: REPORT, DOWNGRADE or DROP, with the
 deciding file:line (zeus/triage.py). --no-triage skips it. --triage RUN.json
@@ -122,7 +127,9 @@ class _Args:
     is False with --no-trim. rejudge / triage_run are the saved run files
     given to --rejudge / --triage. scope_ref is the --scope value: a platform
     ("immunefi") or platform:slug (see zeus/scope.py). no_triage skips
-    the triage step. save writes the run to target/runs/.
+    the triage step. full_judge sends a --specialists judge the whole codebase
+    instead of the files the findings are about (--rejudge always sends it
+    all). save writes the run to target/runs/.
     """
 
     target: Path = DEFAULT_TARGET
@@ -137,6 +144,7 @@ class _Args:
     triage_run: Path | None = None
     scope_ref: str | None = None
     no_triage: bool = False
+    full_judge: bool = False
     save: bool = False
 
 
@@ -183,6 +191,8 @@ def _parse_args(argv: list[str]) -> _Args:
             args.trim = False
         elif arg == "--no-triage":
             args.no_triage = True
+        elif arg == "--full-judge":
+            args.full_judge = True
         elif arg == "--rejudge":
             args.rejudge = Path(_flag_value(argv, i, arg, run_example))
             i += 1
@@ -254,6 +264,7 @@ def _save_run(
     codebase_sha256: str,
     lanes: dict[str, list[Finding]] | None = None,
     rejudged_from: Path | None = None,
+    full_judge: bool = False,
     triage: list[TriageVerdict | None] | None = None,
     scope: Scope | None = None,
     triaged_from: Path | None = None,
@@ -295,6 +306,7 @@ def _save_run(
         "efforts": dict(llm.ROLE_EFFORTS),
         "prompt_caching": llm.PROMPT_CACHING,
         "trimmed": trim,
+        "judge_codebase": "full" if full_judge else "files the findings are about",
     }
     if rejudged_from is not None:
         meta["rejudged_from"] = str(rejudged_from)
@@ -530,7 +542,9 @@ def main() -> None:
                 f"judge={llm.ROLE_MODELS['judge']} (original judge: "
                 f"{saved_meta.get('models', {}).get('judge', 'unknown')})...\n"
             )
-            findings = judge_findings(lanes, codebase)
+            # A re-judge keeps reading the whole codebase, as before the
+            # cited-files judge existed; only --specialists runs are scoped.
+            findings = judge_findings(lanes, codebase, full_codebase=True)
         elif triage_run is not None:
             # No hunting, no judging: triage below runs on the judged findings
             # the saved run already has. Its lanes (if any) are carried over,
@@ -569,7 +583,9 @@ def main() -> None:
                 "judge_findings)...\n"
             )
             try:
-                findings = judge_findings(findings_by_lane, codebase)
+                findings = judge_findings(
+                    findings_by_lane, codebase, full_codebase=args.full_judge
+                )
             except llm.UsageLimitError as err:
                 # The lanes already ran; only the judge hit the limit. Keep the
                 # pooled findings (lightly de-duped) instead of crashing and
@@ -706,6 +722,7 @@ def main() -> None:
             codebase_sha256,
             lanes=lanes,
             rejudged_from=rejudge,
+            full_judge=args.full_judge or rejudge is not None,
             triage=verdicts,
             scope=program_scope,
             triaged_from=triage_run,

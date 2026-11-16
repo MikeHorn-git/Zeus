@@ -263,3 +263,99 @@ def load_codebase(path: str, lang: str, trim: bool = True) -> str:
     if not parts:
         raise ValueError(f"Nothing left to audit under {path} after trimming.")
     return "\n".join(parts)
+
+
+# --- Picking the files a set of findings is about ---------------------------
+# The judge only needs the code the findings are about, not the whole blob.
+# "About" = files the findings mention by path, plus files that define the
+# functions and types they name (a finding citing `adjust_creator_fee_rate` is
+# verified in the file that defines it, even if it never names that file).
+
+_FILE_MARKER = re.compile(r"^// FILE: (.+)$", re.MULTILINE)
+
+# Rust and Solidity definitions. `mod` is left out on purpose: `mod foo;` in a
+# mod.rs only re-exports, it isn't where foo's code lives.
+_DEFINITION = re.compile(
+    r"\b(?:fn|struct|enum|trait|const|static|type|impl|function|contract|"
+    r"interface|library|modifier|event)\s+([A-Za-z_]\w*)"
+)
+
+# A name defined in more files than this (e.g. `new`, `update`) says too
+# little about where to look, so it doesn't pull files in.
+_MAX_DEFINING_FILES = 3
+
+
+def split_files(blob: str) -> dict[str, str]:
+    """Split a load_codebase blob back into per-file blocks, keyed by path.
+
+    Each block keeps its `// FILE:` marker and numbered lines, so blocks can
+    be re-joined into a smaller blob of the same format.
+    """
+    marks = list(_FILE_MARKER.finditer(blob))
+    return {
+        m.group(1): blob[m.start() : nxt.start() if nxt else len(blob)].rstrip("\n")
+        + "\n"
+        for m, nxt in zip(marks, [*marks[1:], None], strict=True)
+    }
+
+
+def _code_names(text: str) -> set[str]:
+    """Identifiers a finding's text names: anything in `backticks`, plus bare
+    words that look like code (snake_case or camelCase), not plain English."""
+    names: set[str] = set()
+    for code in re.findall(r"`([^`]+)`", text):
+        names.update(re.findall(r"[A-Za-z_]\w*", code))
+    names.update(
+        w
+        for w in re.findall(r"\b[A-Za-z_]\w{3,}\b", text)
+        if "_" in w or re.search(r"[a-z][A-Z]", w)
+    )
+    return names
+
+
+def files_for_findings(blob: str, texts: list[str]) -> list[str]:
+    """The files of `blob` that a set of findings is about, in blob order.
+
+    A file counts if a finding's text mentions it by path - its full path or
+    any trailing part of it that identifies one file only (`admin/foo.rs`,
+    or `foo.rs` when no other foo.rs exists) - or if it defines a function or
+    type a finding names, and at most _MAX_DEFINING_FILES files define it.
+
+    Args:
+        blob: a load_codebase blob.
+        texts: the findings' text (location, description, impact, steps).
+
+    Returns:
+        Matching paths, or [] if the findings mention nothing in the blob.
+    """
+    blocks = split_files(blob)
+
+    owners_of_suffix: dict[str, set[str]] = {}
+    for path in blocks:
+        parts = path.split("/")
+        for k in range(len(parts)):
+            owners_of_suffix.setdefault("/".join(parts[k:]), set()).add(path)
+
+    defined_in: dict[str, set[str]] = {}
+    for path, block in blocks.items():
+        for name in _DEFINITION.findall(block):
+            defined_in.setdefault(name, set()).add(path)
+
+    picked: set[str] = set()
+    for text in texts:
+        for suffix, owners in owners_of_suffix.items():
+            if len(owners) == 1 and re.search(
+                rf"(?<![\w.-]){re.escape(suffix)}(?![\w-])", text
+            ):
+                picked |= owners
+        for name in _code_names(text):
+            owners = defined_in.get(name, set())
+            if 1 <= len(owners) <= _MAX_DEFINING_FILES:
+                picked |= owners
+    return [path for path in blocks if path in picked]
+
+
+def select_files(blob: str, paths: list[str]) -> str:
+    """A smaller blob with only `paths`, same format and order as `blob`."""
+    blocks = split_files(blob)
+    return "\n".join(blocks[p] for p in blocks if p in set(paths))
