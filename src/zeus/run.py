@@ -595,10 +595,7 @@ def main() -> None:
                 f"hunter, {specialist_rounds} round(s) each (Module 3's "
                 "run_specialists_parallel)..."
             )
-            print(
-                "Each specialist prints a line per round; the general hunter "
-                "reports once, when it finishes.\n"
-            )
+            print("Each lane prints a line per round as it finishes.\n")
             findings_by_lane = run_specialists_parallel(
                 codebase, context, lang, rounds=specialist_rounds, patience=patience
             )

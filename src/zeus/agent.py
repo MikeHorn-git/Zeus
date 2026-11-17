@@ -301,7 +301,11 @@ at contracts, functions, and guarantees not yet covered by this list.\n\n"
 
 
 def find_bugs_loop(
-    codebase: str, context: str, rounds: int = 5, patience: int = 2
+    codebase: str,
+    context: str,
+    rounds: int = 5,
+    patience: int = 2,
+    label: str | None = None,
 ) -> list[Finding]:
     """Run find_bugs_with_context in a loop, excluding what earlier rounds found.
 
@@ -314,6 +318,9 @@ def find_bugs_loop(
             exclusion list unchanged, so the next round sends the exact same
             prompt again - only sampling variance can turn up anything new.
             The default of 2 still gives that variance one retry.
+        label: the lane name to prefix progress lines with when this loop
+            runs as a lane of the specialist fan-out (e.g. "general_hunter"),
+            matching run_specialist_loop's lines. None prints them unprefixed.
 
     Returns:
         The concatenation of every round's findings, in round order. Rounds
@@ -322,6 +329,9 @@ def find_bugs_loop(
     """
     all_findings: list[Finding] = []
     empty_streak = 0
+    # Every round is a long, otherwise-silent model call, so each one reports
+    # as it finishes - a fan-out run would otherwise look stuck on this lane.
+    prefix = f"  [{label}] " if label else "  "
 
     for round_idx in range(rounds):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
@@ -343,8 +353,9 @@ def find_bugs_loop(
             # Out of quota mid-loop. Stop here and return what earlier rounds
             # already found rather than letting the exception discard them.
             print(
-                f"[usage limit hit — stopping the loop with "
-                f"{len(all_findings)} finding(s) kept] {err}"
+                f"{prefix}usage limit hit — stopping with "
+                f"{len(all_findings)} finding(s) kept: {err}",
+                flush=True,
             )
             break
 
@@ -369,11 +380,18 @@ def find_bugs_loop(
             except (ValidationError, TypeError) as err:
                 print(f"[skipped a malformed finding] {err}")
 
+        print(
+            f"{prefix}round {round_idx + 1}/{rounds}: "
+            f"{len(all_findings) - before} new finding(s)",
+            flush=True,
+        )
+
         empty_streak = 0 if len(all_findings) > before else empty_streak + 1
         if patience and empty_streak >= patience and round_idx + 1 < rounds:
             print(
-                f"[{empty_streak} round(s) in a row found nothing new — stopping "
-                f"early after round {round_idx + 1}/{rounds}]"
+                f"{prefix}{empty_streak} empty round(s) in a row — stopping early, "
+                f"saving {rounds - round_idx - 1} round(s)",
+                flush=True,
             )
             break
 

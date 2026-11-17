@@ -111,14 +111,15 @@ def run_specialists_parallel(
             for specialist in lanes
         }
         future_to_key[
-            executor.submit(find_bugs_loop, codebase, context, rounds, patience)
+            executor.submit(
+                find_bugs_loop,
+                codebase,
+                context,
+                rounds,
+                patience,
+                label=GENERAL_HUNTER_KEY,
+            )
         ] = GENERAL_HUNTER_KEY
-
-        print(
-            f"  [{GENERAL_HUNTER_KEY}] running {rounds} rounds (Module 2's "
-            "find_bugs_loop - reports once, when it finishes)",
-            flush=True,
-        )
 
         # as_completed, not submission order, so each lane announces itself
         # the moment it's done instead of waiting behind a slower one.
