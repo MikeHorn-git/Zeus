@@ -112,6 +112,24 @@ _DEFAULT_SPECIALIST_ROUNDS = 10
 # lane): stop once this many rounds in a row add nothing new. 0 disables it.
 _DEFAULT_PATIENCE = 2
 
+# Every flag _parse_args accepts, listed in the unknown-flag error. Keep in sync
+# with the parser below.
+_KNOWN_FLAGS = (
+    "--solidity",
+    "--rust",
+    "--specialists",
+    "--loop",
+    "--context",
+    "--patience",
+    "--no-trim",
+    "--save",
+    "--rejudge",
+    "--triage",
+    "--scope",
+    "--no-triage",
+    "--full-judge",
+)
+
 
 @dataclass
 class _Args:
@@ -227,6 +245,15 @@ def _parse_args(argv: list[str]) -> _Args:
             if i + 1 < len(argv) and argv[i + 1].isdigit():
                 i += 1
                 args.specialist_rounds = int(argv[i])
+        elif arg.startswith("-"):
+            # Without this, an unknown flag (a typo, or a flag zeus doesn't
+            # have, like --effort) would be taken as the target path and the
+            # run would go ahead silently without the setting.
+            print(
+                f"error: unknown flag {arg}. Known flags: {', '.join(_KNOWN_FLAGS)}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         else:
             args.target = Path(arg)
         i += 1
