@@ -36,8 +36,17 @@ CHEAP_MODEL = os.environ.get("ZEUS_CHEAP_MODEL", "haiku")
 
 # Which model each kind of call uses. Every llm.complete() call names a role:
 #   context  - Module 2's protocol summary. Descriptive, one call: cheap.
-#   hunter   - round 1 of every hunting lane, where most real bugs surface:
-#              main model, because recall here decides what the run can find.
+#   hunter   - round 1 of the general hunter (and the single-shot hunts): the
+#              broad pass, on the main model because its recall decides what
+#              the run can find.
+#   specialist - round 1 of each specialist lane, routed apart from the general
+#              hunter. Default "auto" (see _resolve_auto): the cheap model while
+#              the prompt fits its cheap price tier, else the main model.
+#              Benchmarked (Sonnet vs Haiku specialists, same recall or better
+#              on SecondSwap 12->13/23 known bugs, Phi 11->11/15): Haiku cut
+#              runs by 42-46% on CoW/SecondSwap (~70k-token prompts) but saved
+#              nothing on Phi (~102k tokens, above Haiku's 100K-token tier,
+#              where it also wrote ~50k output tokens per call).
 #   followup - rounds 2+ of a lane's exclusion loop. Most of a run's calls, and
 #              their yield falls off fast: cheap. Extra false positives are
 #              fine, because the judge filters them.
@@ -51,6 +60,7 @@ ROLE_MODELS = {
     for role, default in {
         "context": CHEAP_MODEL,
         "hunter": MODEL,
+        "specialist": "auto",
         "followup": CHEAP_MODEL,
         "judge": MODEL,
         "triage": MODEL,
@@ -73,6 +83,7 @@ ROLE_EFFORTS = {
     for role, default in {
         "context": "low",
         "hunter": "",
+        "specialist": "",
         "followup": "low",
         "judge": "",
         "triage": "",
@@ -92,6 +103,56 @@ def describe_routing() -> str:
         f"{role}={model}" + (f"@{ROLE_EFFORTS[role]}" if ROLE_EFFORTS[role] else "")
         for role, model in ROLE_MODELS.items()
     )
+
+
+# --- "auto" routing ---------------------------------------------------------
+# A role set to "auto" runs on CHEAP_MODEL while its prompt fits the cheap
+# model's low price tier, and on MODEL above it. Haiku 5.5 bills prompts up to
+# 100K tokens at $0.10/$0.50 per MTok and longer ones at $0.50/$2.50; the
+# margin covers the estimate's error.
+_AUTO = "auto"
+_CHEAP_TIER_MAX_TOKENS = 95_000
+
+# Prompt size is estimated from characters, at the tokens-per-character rate
+# measured on this run's earlier calls (in a --specialists run, the context
+# call, which reads the same codebase right before the lanes). Before any call
+# has been measured, this fallback rate is used (cp-swap and CoW both measured
+# ~0.6 tokens per character of numbered code).
+_FALLBACK_TOKENS_PER_CHAR = 0.62
+
+_AUTO_ANNOUNCED: set[str] = set()
+
+
+def _tokens_per_char() -> float:
+    """Input tokens per prompt character, measured over this run's calls."""
+    with _USAGE_LOCK:
+        measured = [e for e in _USAGE_LOG if e.get("chars")]
+    chars = sum(e["chars"] for e in measured)
+    tokens = sum(
+        e["input_tokens"]
+        + e["cache_creation_input_tokens"]
+        + e["cache_read_input_tokens"]
+        for e in measured
+    )
+    return tokens / chars if chars and tokens else _FALLBACK_TOKENS_PER_CHAR
+
+
+def _resolve_auto(role: str, prompt_chars: int) -> str:
+    """The model an "auto" role runs on for a prompt of `prompt_chars`."""
+    estimate = int(prompt_chars * _tokens_per_char())
+    model = CHEAP_MODEL if estimate <= _CHEAP_TIER_MAX_TOKENS else MODEL
+    # Lanes call concurrently; say once per run and role which way it went.
+    with _USAGE_LOCK:
+        first = role not in _AUTO_ANNOUNCED
+        _AUTO_ANNOUNCED.add(role)
+    if first:
+        side = "fits" if model == CHEAP_MODEL else "is above"
+        print(
+            f"  [routing] {role} -> {model}: ~{estimate:,}-token prompt {side} "
+            f"{CHEAP_MODEL}'s cheap tier (<= {_CHEAP_TIER_MAX_TOKENS:,})",
+            flush=True,
+        )
+    return model
 
 
 # The CLI binary. Normally just "claude" on your PATH; override with ZEUS_CLAUDE
@@ -204,14 +265,17 @@ def reset_usage() -> None:
     """Forget all recorded usage. Call once at the start of a run."""
     with _USAGE_LOCK:
         _USAGE_LOG.clear()
+        _AUTO_ANNOUNCED.clear()
 
 
-def _record_usage(envelope: dict, model: str, role: str) -> None:
+def _record_usage(envelope: dict, model: str, role: str, prompt_chars: int = 0) -> None:
     """Pull the usage block out of one CLI envelope and remember it."""
     usage = envelope.get("usage") or {}
     entry = {field: int(usage.get(field, 0) or 0) for field in _TOKEN_FIELDS}
     entry["model"] = model
     entry["role"] = role
+    # Prompt length in characters, so "auto" routing can measure tokens/char.
+    entry["chars"] = prompt_chars
     # The concrete model id(s) the alias resolved to, from the envelope's
     # modelUsage keys - shows e.g. which Haiku "haiku" actually ran.
     entry["resolved"] = sorted(envelope.get("modelUsage") or {})
@@ -340,6 +404,9 @@ def complete(
         known = ", ".join(ROLE_MODELS)
         raise ValueError(f"Unknown role {role!r}. Known roles: {known}")
     model = ROLE_MODELS[role]
+    prompt_chars = len(system) + len(user)
+    if model == _AUTO:
+        model = _resolve_auto(role, prompt_chars)
 
     if shutil.which(CLAUDE_BIN) is None:
         raise RuntimeError(
@@ -420,7 +487,7 @@ def complete(
             f"The model reported an error: {envelope.get('result') or envelope}"
         )
 
-    _record_usage(envelope, model, role)
+    _record_usage(envelope, model, role, prompt_chars)
     return envelope.get("result") or ""
 
 

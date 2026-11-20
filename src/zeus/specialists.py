@@ -728,7 +728,7 @@ def run_specialist(codebase: str, context: str, specialist_key: str) -> list[Fin
     system_prompt, user_prompt_template = _PROMPTS[specialist_key]
     user_prompt = user_prompt_template.format(codebase=codebase, context=context)
 
-    raw = llm.complete(system_prompt, user_prompt, json_mode=True)
+    raw = llm.complete(system_prompt, user_prompt, json_mode=True, role="specialist")
 
     try:
         data = llm.extract_json(raw)
@@ -800,9 +800,9 @@ def run_specialist_loop(
         else:
             user_prompt = plain_template.format(codebase=codebase, context=context)
 
-        # Same routing as agent.find_bugs_loop: round 1 on the main model, the
-        # exclusion rounds after it on the cheap one.
-        role = "hunter" if round_no == 1 else "followup"
+        # Round 1 is the "specialist" role (routed on its own, see
+        # llm.ROLE_MODELS), the exclusion rounds after it run as "followup".
+        role = "specialist" if round_no == 1 else "followup"
         try:
             raw = llm.complete(system_prompt, user_prompt, json_mode=True, role=role)
         except llm.UsageLimitError as err:
