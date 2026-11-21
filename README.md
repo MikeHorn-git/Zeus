@@ -49,6 +49,7 @@ uv run zeus --solidity --specialists 3 --save <target>
 | `--no-triage` | triage on | Skip triage after the judge. |
 | `--full-judge` | off | Send the judge the whole codebase instead of only the files the findings are about. |
 | `--no-trim` | trim on | Keep test code, plain comments and blank lines in the prompt. |
+| `--upstream URL[@ref]` | off | The project the target forks (git URL with an optional tag/branch/commit, or a local directory). With `--specialists`, lanes hunt a fork-focused codebase: files identical to upstream show declarations only, changed lines are marked `N:+`, and duplicate contracts (e.g. flattened libraries) are collapsed. The judge and triage still read the full code. |
 
 The target is the directory to audit, given as a plain argument. An unknown
 flag is an error.

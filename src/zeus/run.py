@@ -71,6 +71,7 @@ from . import llm
 from .agent import find_bugs, find_bugs_loop, find_bugs_with_context
 from .codebase import load_codebase
 from .context import build_context
+from .fork import ForkError, ForkView, focus
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
 from .schema import Finding, TriageVerdict
@@ -128,6 +129,7 @@ _KNOWN_FLAGS = (
     "--scope",
     "--no-triage",
     "--full-judge",
+    "--upstream",
 )
 
 
@@ -147,7 +149,9 @@ class _Args:
     ("immunefi") or platform:slug (see zeus/scope.py). no_triage skips
     the triage step. full_judge sends a --specialists judge the whole codebase
     instead of the files the findings are about (--rejudge always sends it
-    all). save writes the run to target/runs/.
+    all). upstream is the --upstream value (URL[@ref] or a directory) of the
+    project the target forks (see zeus/fork.py). save writes the run to
+    target/runs/.
     """
 
     target: Path = DEFAULT_TARGET
@@ -163,6 +167,7 @@ class _Args:
     scope_ref: str | None = None
     no_triage: bool = False
     full_judge: bool = False
+    upstream: str | None = None
     save: bool = False
 
 
@@ -211,6 +216,11 @@ def _parse_args(argv: list[str]) -> _Args:
             args.no_triage = True
         elif arg == "--full-judge":
             args.full_judge = True
+        elif arg == "--upstream":
+            args.upstream = _flag_value(
+                argv, i, arg, "https://github.com/Uniswap/v2-core@v1.0.1"
+            )
+            i += 1
         elif arg == "--rejudge":
             args.rejudge = Path(_flag_value(argv, i, arg, run_example))
             i += 1
@@ -296,6 +306,7 @@ def _save_run(
     scope: Scope | None = None,
     triaged_from: Path | None = None,
     judge_decisions: list[dict] | None = None,
+    fork: ForkView | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -335,6 +346,8 @@ def _save_run(
         "prompt_caching": llm.PROMPT_CACHING,
         "trimmed": trim,
         "judge_codebase": "full" if full_judge else "files the findings are about",
+        # How the target compares with its upstream, when --upstream was given.
+        "fork": fork.summary() if fork else None,
         # What this run's model calls cost, overall and per pipeline stage.
         "usage": {"totals": llm.usage_summary(), "by_role": llm.usage_by_role()},
     }
@@ -502,6 +515,13 @@ def main() -> None:
     # --scope PLATFORM[:slug]: checked now (platform name, a mode that triages)
     # so a typo fails before anything runs; the lookup itself, which needs the
     # target and the network, happens once the banner is printed below.
+    if args.upstream is not None and specialist_rounds is None:
+        print(
+            "error: --upstream focuses the hunting lanes, so it needs --specialists.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     if args.scope_ref is not None:
         try:
             parse_scope_ref(args.scope_ref)
@@ -573,6 +593,28 @@ def main() -> None:
                 "listed in-scope assets"
                 + (f"; not listed: {shown}" if unlisted else "")
             )
+    # --upstream: the lanes hunt a codebase focused on what the fork changed;
+    # context, judge and triage keep the full one (see zeus/fork.py).
+    fork_view: ForkView | None = None
+    if args.upstream is not None:
+        try:
+            fork_view = focus(codebase, target, lang, args.upstream)
+        except ForkError as err:
+            print(f"error: {err}", file=sys.stderr)
+            sys.exit(2)
+        print(
+            f"Fork of {fork_view.upstream}: {len(fork_view.identical)} identical "
+            f"file(s) (declarations only), {len(fork_view.modified)} modified "
+            f"({sum(n for _, n in fork_view.modified.values())} changed lines), "
+            f"{len(fork_view.new)} new"
+            + (
+                f"; {fork_view.duplicate_units} duplicate contract(s) collapsed"
+                if fork_view.duplicate_units
+                else ""
+            )
+            + f". Lanes read {len(fork_view.blob):,} of {len(codebase):,} chars "
+            f"({100 * len(fork_view.blob) // len(codebase)}%)."
+        )
     if source_run is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
         print(
             "warning: the code under the target changed since that run, so this "
@@ -635,7 +677,11 @@ def main() -> None:
             )
             print("Each lane prints a line per round as it finishes.\n")
             findings_by_lane = run_specialists_parallel(
-                codebase, context, lang, rounds=specialist_rounds, patience=patience
+                fork_view.blob if fork_view else codebase,
+                context,
+                lang,
+                rounds=specialist_rounds,
+                patience=patience,
             )
             lanes = findings_by_lane
             # The raw, un-reconciled pool from every lane. This is the safety
@@ -792,6 +838,7 @@ def main() -> None:
             scope=program_scope,
             triaged_from=triage_run,
             judge_decisions=judge_decisions,
+            fork=fork_view,
         )
         if judge_skipped and not save:
             print(
