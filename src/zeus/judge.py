@@ -95,7 +95,14 @@ finding from scratch is not a reason to drop it; checking it against the \
 code is your job, re-auditing from zero is not.
 5. DROP anything that doesn't meet the evidence bar: no exact location, no \
 concrete flawed logic, or no reachable exploit steps. Auditors sometimes \
-over-report; your list should not.
+over-report; your list should not. The bar is about evidence only: \
+"reachable" means the steps can actually execute, not that an unprivileged \
+attacker can run them. A finding whose trigger needs a privileged or trusted \
+role (admin, owner, governance, a solver, keeper or relayer, an operator \
+running a script) still meets the bar - keep it, and state that trigger in its \
+description. Whether a trusted actor, an excluded impact or a low payout rules \
+it out is decided after you, by triage, against the bounty program's own \
+rules; dropping it here takes that choice away.
 6. VERIFY against the codebase below, and drop on CONTRADICTION, not on \
 absence of proof. For every finding, read the code at its cited location. If \
 the code directly contradicts the finding's central claim - the pattern it \
@@ -162,8 +169,9 @@ exactly one entry per id, in id order:
 - "kept", with "into" = the number (1-based, in your "findings" order) of the \
 final finding it went into. Several ids kept into the same number is a merge.
 - "dropped", with "reason" naming the rule (5: evidence bar, 6: contradicted \
-by the code, 7: initializer pattern) and the deciding fact - for rule 6, the \
-file:line that contradicts it.
+by the code, 7: initializer pattern) and the deciding fact - for rule 5, the \
+evidence that is missing; for rule 6, the file:line that contradicts it. "Only \
+a trusted role can trigger it" is never a reason (see rule 5).
 A finding is never silently lost: if you are unsure, keep it (rule 4).
 
 # Output format
