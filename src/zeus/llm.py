@@ -116,9 +116,9 @@ _CHEAP_TIER_MAX_TOKENS = 95_000
 # Prompt size is estimated from characters, at the tokens-per-character rate
 # measured on this run's earlier calls (in a --specialists run, the context
 # call, which reads the same codebase right before the lanes). Before any call
-# has been measured, this fallback rate is used (cp-swap and CoW both measured
-# ~0.6 tokens per character of numbered code).
-_FALLBACK_TOKENS_PER_CHAR = 0.62
+# has been measured, this fallback rate is used (with tools disabled, Phi and
+# cp-swap prompts measured ~0.41-0.43 tokens per character).
+_FALLBACK_TOKENS_PER_CHAR = 0.43
 
 _AUTO_ANNOUNCED: set[str] = set()
 
@@ -422,9 +422,18 @@ def complete(
     #                       reliably (the actual text lands in its "result").
     # --model            : the model for this call's role (see ROLE_MODELS).
     # --system-prompt    : REPLACE Claude Code's default agent persona with ours,
-    #                       so the model behaves like the plain auditor we want,
-    #                       not a coding agent with tools. The user message goes
-    #                       in on stdin, which keeps big codebases off argv.
+    #                       so the model behaves like the plain auditor we want.
+    #                       The user message goes in on stdin, which keeps big
+    #                       codebases off argv.
+    # --tools ""         : no tools. Replacing the persona does not remove them:
+    #                       the CLI still sent its tool definitions with every
+    #                       call - measured 24,662 input tokens for a 1-character
+    #                       message, vs 886 with --tools "" - and the model could
+    #                       use them mid-audit (read files, run commands), which
+    #                       code under audit could try to steer. Zeus puts all
+    #                       the code in the prompt; it needs no tools.
+    # --strict-mcp-config: and no MCP servers from the user's setup either, so
+    #                       none can attach tools of their own.
     # --effort           : only when the role sets one (see ROLE_EFFORTS);
     #                       otherwise the CLI's default applies.
     cmd = [
@@ -436,6 +445,9 @@ def complete(
         model,
         "--system-prompt",
         system_prompt,
+        "--tools",
+        "",
+        "--strict-mcp-config",
     ]
     if ROLE_EFFORTS[role]:
         cmd += ["--effort", ROLE_EFFORTS[role]]
