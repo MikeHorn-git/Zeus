@@ -295,6 +295,7 @@ def _save_run(
     triage: list[TriageVerdict | None] | None = None,
     scope: Scope | None = None,
     triaged_from: Path | None = None,
+    judge_decisions: list[dict] | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -358,6 +359,8 @@ def _save_run(
     }
     if triage is not None:
         payload["triage"] = [v.model_dump() if v else None for v in triage]
+    if judge_decisions is not None:
+        payload["judge_decisions"] = judge_decisions
     if lanes is not None:
         payload["lanes"] = {
             key: [f.model_dump() for f in lane] for key, lane in lanes.items()
@@ -396,6 +399,36 @@ def _load_run(
         }
     findings = [Finding(**item) for item in payload.get("findings", [])]
     return payload["_meta"], lanes, findings
+
+
+def _print_judge_decisions(decisions: list[dict], n_final: int) -> None:
+    """Summarise what the judge did with the lane findings: how many it kept
+    (and merged), and each one it dropped or didn't account for, with why.
+
+    This is where a finding that a lane found but the run doesn't report can
+    be traced. The full list goes into the saved run as judge_decisions.
+    """
+    kept = [d for d in decisions if d["action"] == "kept"]
+    dropped = [d for d in decisions if d["action"] == "dropped"]
+    lost = [d for d in decisions if d["action"] == "unaccounted"]
+    sources: dict[str, int] = {}
+    for d in kept:
+        sources[d["into"]] = sources.get(d["into"], 0) + 1
+    merges = sum(1 for n in sources.values() if n > 1)
+    print(
+        f"[judge] {len(decisions)} lane finding(s) -> {n_final} final: "
+        f"{len(kept)} kept ({merges} merged group(s)), {len(dropped)} dropped"
+        + (f", {len(lost)} UNACCOUNTED" if lost else "")
+    )
+    shown = 25
+    for d in (dropped + lost)[:shown]:
+        why = d.get("reason") or "no decision from the judge"
+        print(
+            f"  {d['action']:11} {d['pool']:>4} [{d['lane']}] {d['title'][:70]} — {why[:120]}"
+        )
+    if len(dropped) + len(lost) > shown:
+        print(f"  ... {len(dropped) + len(lost) - shown} more (all saved with --save)")
+    print()
 
 
 def _dedup(findings: list[Finding]) -> list[Finding]:
@@ -560,6 +593,8 @@ def main() -> None:
     judge_skipped = False
     # Pre-judge lane findings, saved with the run so it can be re-judged.
     lanes: dict[str, list[Finding]] | None = None
+    # What the judge did with each lane finding (see judge._decisions_report).
+    judge_decisions: list[dict] | None = None
 
     try:
         if rejudge is not None:
@@ -573,7 +608,10 @@ def main() -> None:
             )
             # A re-judge keeps reading the whole codebase, as before the
             # cited-files judge existed; only --specialists runs are scoped.
-            findings = judge_findings(lanes, codebase, full_codebase=True)
+            findings, judge_decisions = judge_findings(
+                lanes, codebase, full_codebase=True
+            )
+            _print_judge_decisions(judge_decisions, len(findings))
         elif triage_run is not None:
             # No hunting, no judging: triage below runs on the judged findings
             # the saved run already has. Its lanes (if any) are carried over,
@@ -609,9 +647,10 @@ def main() -> None:
                 "judge_findings)...\n"
             )
             try:
-                findings = judge_findings(
+                findings, judge_decisions = judge_findings(
                     findings_by_lane, codebase, full_codebase=args.full_judge
                 )
+                _print_judge_decisions(judge_decisions, len(findings))
             except llm.UsageLimitError as err:
                 # The lanes already ran; only the judge hit the limit. Keep the
                 # pooled findings (lightly de-duped) instead of crashing and
@@ -752,6 +791,7 @@ def main() -> None:
             triage=verdicts,
             scope=program_scope,
             triaged_from=triage_run,
+            judge_decisions=judge_decisions,
         )
         if judge_skipped and not save:
             print(

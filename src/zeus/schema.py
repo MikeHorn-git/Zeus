@@ -56,6 +56,30 @@ class Finding(BaseModel):
     )
 
 
+class JudgeDecision(BaseModel):
+    """What the judge did with one pooled (pre-judge) finding.
+
+    Every pooled finding gets one: kept - it went into a final finding, which
+    `into` numbers (1-based, in the judge's output order); several kept
+    decisions into the same number are a merge - or dropped, with the reason.
+    Validates what judge.py's JSON template asks for - keep in sync.
+    """
+
+    pool: str = Field(description="The pooled finding's id, e.g. 'P3'.")
+
+    action: Literal["kept", "dropped"] = Field(
+        description="kept (into a final finding) or dropped."
+    )
+
+    into: int | None = Field(
+        default=None, description="For kept: the final finding's number."
+    )
+
+    reason: str = Field(
+        default="", description="For dropped: which rule, and the deciding code."
+    )
+
+
 # Triage's own ladder: one step below "low" for things worth knowing but not
 # worth a bounty (e.g. impact only on an outside consumer of an oracle).
 TriageSeverity = Literal["critical", "high", "medium", "low", "informational"]
