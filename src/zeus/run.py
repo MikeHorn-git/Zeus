@@ -69,6 +69,7 @@ from pathlib import Path
 
 from . import llm
 from .agent import find_bugs, find_bugs_loop, find_bugs_with_context
+from .chain import chain_findings
 from .codebase import load_codebase
 from .context import build_context
 from .fork import ForkError, ForkView, focus
@@ -130,6 +131,7 @@ _KNOWN_FLAGS = (
     "--no-triage",
     "--full-judge",
     "--upstream",
+    "--no-chain",
 )
 
 
@@ -150,7 +152,8 @@ class _Args:
     the triage step. full_judge sends a --specialists judge the whole codebase
     instead of the files the findings are about (--rejudge always sends it
     all). upstream is the --upstream value (URL[@ref] or a directory) of the
-    project the target forks (see zeus/fork.py). save writes the run to
+    project the target forks (see zeus/fork.py). no_chain skips the chain
+    pass after the judge (see zeus/chain.py). save writes the run to
     target/runs/.
     """
 
@@ -168,6 +171,7 @@ class _Args:
     no_triage: bool = False
     full_judge: bool = False
     upstream: str | None = None
+    no_chain: bool = False
     save: bool = False
 
 
@@ -216,6 +220,8 @@ def _parse_args(argv: list[str]) -> _Args:
             args.no_triage = True
         elif arg == "--full-judge":
             args.full_judge = True
+        elif arg == "--no-chain":
+            args.no_chain = True
         elif arg == "--upstream":
             args.upstream = _flag_value(
                 argv, i, arg, "https://github.com/Uniswap/v2-core@v1.0.1"
@@ -277,6 +283,8 @@ def _print_finding(
     """Pretty-print one finding as a readable block, with its triage verdict
     on top when triage ran."""
     print(f"\n[{index}] {finding.severity.upper()}  —  {finding.title}")
+    if finding.combines:
+        print(f"    chains:   {' + '.join(finding.combines)}")
     if verdict is not None:
         print(
             f"    triage:   {verdict.verdict} ({verdict.severity}) — "
@@ -763,6 +771,32 @@ def main() -> None:
         agent = "zeus.agent.find_bugs (single call)"
     if judge_skipped:
         agent += " [JUDGE SKIPPED: usage limit — raw pooled findings, may contain duplicates]"
+
+    # Chaining: judged findings that combine into a more severe one (see
+    # zeus/chain.py). Wherever a judge ran this run; a skipped judge leaves raw
+    # pooled findings, which aren't worth combining until they're reconciled.
+    if (
+        not args.no_chain
+        and not judge_skipped
+        and len(findings) >= 2
+        and (specialist_rounds is not None or rejudge is not None)
+    ):
+        print(
+            f"Looking for chains among {len(findings)} finding(s) "
+            f"(chain={llm.ROLE_MODELS['chain']})..."
+        )
+        try:
+            chains = chain_findings(findings, codebase)
+        except llm.UsageLimitError as err:
+            print(f"[usage limit hit at the chain pass — skipping it] {err}")
+            chains = []
+        for c in chains:
+            print(
+                f"  [chain] {c.severity.upper()} {c.title[:80]} = {' + '.join(c.combines)}"
+            )
+        print(f"[chain] {len(chains)} combination(s) found\n")
+        findings += chains
+        agent += " + chain"
 
     # Sort worst-first so the scariest thing is at the top.
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))

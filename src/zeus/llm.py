@@ -52,6 +52,8 @@ CHEAP_MODEL = os.environ.get("ZEUS_CHEAP_MODEL", "haiku")
 #              fine, because the judge filters them.
 #   judge    - reconciles and verifies everything against the code; it is the
 #              precision gate, so it stays on the main model.
+#   chain    - looks for judged findings that combine into a more severe
+#              one: reasoning over code, so the main model.
 #   triage   - decides which judged findings a bug bounty would pay for: a
 #              judgment call over the whole codebase, so the main model too.
 # Any role can be overridden with ZEUS_MODEL_<ROLE>, e.g. ZEUS_MODEL_JUDGE=opus.
@@ -63,6 +65,7 @@ ROLE_MODELS = {
         "specialist": "auto",
         "followup": CHEAP_MODEL,
         "judge": MODEL,
+        "chain": MODEL,
         "triage": MODEL,
     }.items()
 }
@@ -86,6 +89,7 @@ ROLE_EFFORTS = {
         "specialist": "",
         "followup": "low",
         "judge": "",
+        "chain": "",
         "triage": "",
     }.items()
 }

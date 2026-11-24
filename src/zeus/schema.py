@@ -55,6 +55,12 @@ class Finding(BaseModel):
         description="Concrete, ordered steps to trigger the bug."
     )
 
+    combines: list[str] = Field(
+        default_factory=list,
+        description="For a chained finding (see chain.py): the titles of the "
+        "findings it combines. Empty for an ordinary finding.",
+    )
+
 
 class JudgeDecision(BaseModel):
     """What the judge did with one pooled (pre-judge) finding.
