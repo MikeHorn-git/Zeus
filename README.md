@@ -47,6 +47,7 @@ uv run zeus --solidity --specialists 3 --save <target>
 | `--save` | off | Save findings, pre-judge lane findings and token usage to `target/runs/`. Needed for `--rejudge` and `--triage`. |
 | `--scope PLATFORM` | off | Look up the target's bounty program (`immunefi`) and triage against its assets, impacts and exclusions. `immunefi:<slug>` picks the program by hand. Only with a mode that triages (`--specialists`, `--rejudge`, `--triage`). |
 | `--no-triage` | triage on | Skip triage after the judge. |
+| `--coverage FILE` | off | An lcov report (e.g. `forge coverage --report lcov`). With `--specialists`, the lanes get a short note listing the state-changing functions no test calls and the branches no test takes. Files the report is older than are skipped. |
 | `--no-chain` | chaining on | Skip the chain pass after the judge, which reports findings that combine into a more severe one (e.g. two Mediums that together cause a High impact). |
 | `--full-judge` | off | Send the judge the whole codebase instead of only the files the findings are about. |
 | `--no-trim` | trim on | Keep test code, plain comments and blank lines in the prompt. |

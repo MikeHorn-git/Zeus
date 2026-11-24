@@ -72,6 +72,7 @@ from .agent import find_bugs, find_bugs_loop, find_bugs_with_context
 from .chain import chain_findings
 from .codebase import load_codebase
 from .context import build_context
+from .coverage import CoverageError, CoverageGaps, find_gaps
 from .fork import ForkError, ForkView, focus
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
@@ -132,6 +133,7 @@ _KNOWN_FLAGS = (
     "--full-judge",
     "--upstream",
     "--no-chain",
+    "--coverage",
 )
 
 
@@ -153,8 +155,9 @@ class _Args:
     instead of the files the findings are about (--rejudge always sends it
     all). upstream is the --upstream value (URL[@ref] or a directory) of the
     project the target forks (see zeus/fork.py). no_chain skips the chain
-    pass after the judge (see zeus/chain.py). save writes the run to
-    target/runs/.
+    pass after the judge (see zeus/chain.py). coverage is the --coverage lcov
+    report whose untested code the lanes are pointed at (see
+    zeus/coverage.py). save writes the run to target/runs/.
     """
 
     target: Path = DEFAULT_TARGET
@@ -172,6 +175,7 @@ class _Args:
     full_judge: bool = False
     upstream: str | None = None
     no_chain: bool = False
+    coverage: Path | None = None
     save: bool = False
 
 
@@ -222,6 +226,9 @@ def _parse_args(argv: list[str]) -> _Args:
             args.full_judge = True
         elif arg == "--no-chain":
             args.no_chain = True
+        elif arg == "--coverage":
+            args.coverage = Path(_flag_value(argv, i, arg, "lcov.info"))
+            i += 1
         elif arg == "--upstream":
             args.upstream = _flag_value(
                 argv, i, arg, "https://github.com/Uniswap/v2-core@v1.0.1"
@@ -315,6 +322,7 @@ def _save_run(
     triaged_from: Path | None = None,
     judge_decisions: list[dict] | None = None,
     fork: ForkView | None = None,
+    coverage: CoverageGaps | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -356,6 +364,8 @@ def _save_run(
         "judge_codebase": "full" if full_judge else "files the findings are about",
         # How the target compares with its upstream, when --upstream was given.
         "fork": fork.summary() if fork else None,
+        # The test-coverage gaps the lanes were pointed at, with --coverage.
+        "coverage": coverage.summary() if coverage else None,
         # What this run's model calls cost, overall and per pipeline stage.
         "usage": {"totals": llm.usage_summary(), "by_role": llm.usage_by_role()},
     }
@@ -523,12 +533,13 @@ def main() -> None:
     # --scope PLATFORM[:slug]: checked now (platform name, a mode that triages)
     # so a typo fails before anything runs; the lookup itself, which needs the
     # target and the network, happens once the banner is printed below.
-    if args.upstream is not None and specialist_rounds is None:
-        print(
-            "error: --upstream focuses the hunting lanes, so it needs --specialists.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    for flag, value in (("--upstream", args.upstream), ("--coverage", args.coverage)):
+        if value is not None and specialist_rounds is None:
+            print(
+                f"error: {flag} focuses the hunting lanes, so it needs --specialists.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
 
     if args.scope_ref is not None:
         try:
@@ -623,6 +634,29 @@ def main() -> None:
             + f". Lanes read {len(fork_view.blob):,} of {len(codebase):,} chars "
             f"({100 * len(fork_view.blob) // len(codebase)}%)."
         )
+
+    # --coverage: a short note listing the code the project's tests never run,
+    # put at the top of the lanes' codebase (see zeus/coverage.py).
+    gaps: CoverageGaps | None = None
+    if args.coverage is not None:
+        audited = re.findall(r"^// FILE: (.+)$", codebase, re.MULTILINE)
+        try:
+            gaps = find_gaps(args.coverage, target, audited)
+        except CoverageError as err:
+            print(f"error: {err}", file=sys.stderr)
+            sys.exit(2)
+        print(
+            f"Coverage ({args.coverage.name}): "
+            f"{sum(map(len, gaps.untested_functions.values()))} untested "
+            "state-changing function(s), "
+            f"{sum(map(len, gaps.untaken_branches.values()))} branch line(s) never "
+            f"taken, in {gaps.matched_files}/{len(audited)} audited file(s)"
+            + (
+                f"; skipped as older than the code: {', '.join(gaps.stale_files)}"
+                if gaps.stale_files
+                else ""
+            )
+        )
     if source_run is not None and codebase_sha256 != saved_meta.get("codebase_sha256"):
         print(
             "warning: the code under the target changed since that run, so this "
@@ -685,7 +719,8 @@ def main() -> None:
             )
             print("Each lane prints a line per round as it finishes.\n")
             findings_by_lane = run_specialists_parallel(
-                fork_view.blob if fork_view else codebase,
+                (gaps.note + "\n" if gaps else "")
+                + (fork_view.blob if fork_view else codebase),
                 context,
                 lang,
                 rounds=specialist_rounds,
@@ -873,6 +908,7 @@ def main() -> None:
             triaged_from=triage_run,
             judge_decisions=judge_decisions,
             fork=fork_view,
+            coverage=gaps,
         )
         if judge_skipped and not save:
             print(
