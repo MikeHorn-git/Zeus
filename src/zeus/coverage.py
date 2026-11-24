@@ -105,14 +105,38 @@ def _match(report_paths: list[str], rel: str) -> str | None:
     return min(hits, key=len) if hits else None
 
 
-def _header(source_lines: list[str], line: int) -> str:
-    """A function's declaration text: from its line up to the opening brace."""
+_DECL = re.compile(r"\b(function|modifier|constructor|fallback|receive|fn)\b")
+
+# How far above the reported line a declaration may start. Forge reports a
+# function at its `function` line; Hardhat's solidity-coverage reports a
+# multi-line signature at the line that opens the body (`) external {`).
+_MAX_SIGNATURE_LINES = 20
+
+
+def _declaration(source_lines: list[str], line: int) -> tuple[int, str]:
+    """A function's declaration line and text, from the line a report gives.
+
+    Walks back from `line` to the nearest declaration keyword, then reads the
+    declaration up to its opening brace. Returns (0, "") if there is none, or
+    if `line` falls past the signature, inside a body.
+    """
+    if not 0 < line <= len(source_lines):
+        return 0, ""
+    for start in range(line, max(0, line - _MAX_SIGNATURE_LINES), -1):
+        if _DECL.search(source_lines[start - 1]):
+            break
+    else:
+        return 0, ""
+    # The reported line must still be part of the signature: a body opened
+    # before it means the line is inside the function, so the file has moved.
+    if any("{" in s or ";" in s for s in source_lines[start - 1 : line - 1]):
+        return 0, ""
     text = []
-    for s in source_lines[line - 1 : line + 7]:
+    for s in source_lines[start - 1 : max(line, start + 7)]:
         text.append(s)
         if "{" in s or ";" in s:
             break
-    return " ".join(text)
+    return start, " ".join(text)
 
 
 def find_gaps(report: Path, target: Path, files: list[str]) -> CoverageGaps:
@@ -146,10 +170,13 @@ def find_gaps(report: Path, target: Path, files: list[str]) -> CoverageGaps:
         # If the report's line for any function doesn't hold that function, the
         # file changed since the report was made: every line number in it -
         # branches too - is off, so the whole file is skipped.
-        if any(
-            not (0 < line <= len(source))
-            or name.rsplit(".", 1)[-1] not in _header(source, line)
+        decls = {
+            name: _declaration(source, line)
             for name, (line, _) in cov.functions.items()
+        }
+        if any(
+            not start or name.rsplit(".", 1)[-1] not in text
+            for name, (start, text) in decls.items()
         ):
             gaps.stale_files.append(rel)
             continue
@@ -157,12 +184,14 @@ def find_gaps(report: Path, target: Path, files: list[str]) -> CoverageGaps:
         for name, (line, hits) in sorted(
             cov.functions.items(), key=lambda kv: kv[1][0]
         ):
+            start, text = decls[name]
             # An unnamed function in lcov ("Contract.") is the fallback.
             short = name.rsplit(".", 1)[-1] or "fallback"
             if hits:
                 tested_ranges.append(line)
-            elif not _VIEW.search(_header(source, line)):
-                untested.append((short, line))
+            # Modifiers are checks, not entry points; view/pure rarely matter.
+            elif not _VIEW.search(text) and not re.search(r"\bmodifier\b", text):
+                untested.append((short, start))
         if untested:
             gaps.untested_functions[rel] = untested
         # A branch counts only inside a tested function: in an untested one the
