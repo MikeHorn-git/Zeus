@@ -190,7 +190,26 @@ now-invalid id.
 "close"/"withdraw" side only updates one of them.
 - Re-entering a lifecycle stage that was meant to be one-shot (re-initializing \
 an already-initialized entity, re-triggering a completion step) because \
-nothing marks the stage as already consumed.\
+nothing marks the stage as already consumed.
+- Gates checked only on entry. A flag or setting checked when an entity \
+enters a stage (an item allowed to be listed, a token supported, a plan open) \
+must still hold at every later step that relies on it (purchase, completion, \
+claim). If the setting can be switched off afterwards, do entities already in \
+flight still go through, ignoring the change?
+- Settings that can be switched on but never off. A registry, allowlist or \
+support flag with an add path and no remove path, or a parameter with no way \
+to unwind: what happens to users and their funds when the listed thing later \
+has to be withdrawn?
+- An entity moved out of reach. When a user moves their entity somewhere else \
+(escrowed, listed, locked, delegated), does an operation that is supposed to \
+apply to it - a reallocation, clawback, revocation, or penalty - now miss it, \
+so the user escapes it by moving first?
+- Progress made while split off. When part of an entity is split off (listed, \
+escrowed, delegated) and the owner keeps making progress on the rest \
+(claiming, vesting, accruing), what happens when the split-off part comes \
+back (unlisted, cancelled, returned)? Is it credited with the progress made \
+meanwhile, or are those amounts locked, or the limits computed from them \
+counted twice?\
 """,
 )
 
