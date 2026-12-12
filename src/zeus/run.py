@@ -294,8 +294,9 @@ def _print_finding(
         print(f"    chains:   {' + '.join(finding.combines)}")
     if verdict is not None:
         print(
-            f"    triage:   {verdict.verdict} ({verdict.severity}) — "
-            f"trigger: {verdict.trigger}"
+            f"    triage:   {verdict.verdict} ({verdict.severity})"
+            + (f" [rule: {verdict.rule}]" if verdict.rule else "")
+            + f" — trigger: {verdict.trigger}"
         )
         print(f"    why:      {verdict.reason}")
     print(f"    location: {finding.location}")

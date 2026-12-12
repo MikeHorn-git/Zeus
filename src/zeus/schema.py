@@ -91,6 +91,71 @@ class JudgeDecision(BaseModel):
 TriageSeverity = Literal["critical", "high", "medium", "low", "informational"]
 
 
+class TriageFacts(BaseModel):
+    """The facts triage's model reports about one judged finding.
+
+    triage.py turns them into a verdict with fixed rules, so the model never
+    decides REPORT/DROP itself. Validates what triage.py's JSON template asks
+    for - keep in sync.
+    """
+
+    trigger: Literal[
+        "anyone", "outside_role", "operator_routine", "operator_malicious"
+    ] = Field(description="Who can trigger it (see triage._QUESTIONS).")
+
+    trigger_check: str = Field(
+        default="", description="The file:line of the access check on the path."
+    )
+
+    impact: Literal[
+        "theft",
+        "permanent_lock",
+        "temporary_freeze",
+        "wrong_accounting",
+        "griefing",
+        "none",
+    ] = Field(description="What the finding actually achieves.")
+
+    impact_severity: TriageSeverity = Field(
+        description="The severity that confirmed impact deserves."
+    )
+
+    outside_only: bool = Field(
+        default=False,
+        description="True if only outside consumers are affected, with no "
+        "funds at risk in the protocol.",
+    )
+
+    intended_quote: str = Field(
+        default="",
+        description="Exact text of a comment or doc in the code saying the "
+        "behavior is deliberate; empty if none.",
+    )
+
+    in_scope: bool | None = Field(
+        default=None,
+        description="With program rules listing assets: is the code in scope?",
+    )
+
+    listed_impact: str = Field(
+        default="",
+        description="With program rules listing impacts: the exact listed "
+        "impact that matches, or empty.",
+    )
+
+    listed_severity: TriageSeverity | None = Field(
+        default=None, description="The severity the program lists that impact at."
+    )
+
+    exclusion: str = Field(
+        default="",
+        description="With program rules: the exact exclusion text that covers "
+        "this finding, or empty.",
+    )
+
+    reason: str = Field(default="", description="The deciding facts, citing file:line.")
+
+
 class TriageVerdict(BaseModel):
     """Whether one judged finding is worth reporting to a bug bounty program.
 
@@ -113,4 +178,15 @@ class TriageVerdict(BaseModel):
     reason: str = Field(
         description="The deciding fact, citing the file:line that shows it, "
         "and the matching listed impact when program rules list impacts."
+    )
+
+    rule: str = Field(
+        default="",
+        description="The triage rule that decided the verdict (triage.RULES).",
+    )
+
+    facts: dict = Field(
+        default_factory=dict,
+        description="The TriageFacts the verdict was derived from, with "
+        "unverified quotes cleared.",
     )
