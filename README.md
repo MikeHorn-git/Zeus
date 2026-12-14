@@ -64,7 +64,7 @@ Re-run one step of a run saved with `--save`, without hunting again:
 | --- | --- |
 | `--rejudge RUN.json` | Run only the judge on the saved lane findings, e.g. to compare judge models. |
 | `--triage RUN.json` | Run only triage on the saved judged findings, optionally with `--scope immunefi`. |
-| `--poc RUN.json` | Write and run a proof-of-concept test for each REPORT finding (medium and above), locally in a throwaway copy: Foundry or Hardhat in the project's own suite; Anchor natively in `solana-program-test` (no validator; programs whose CPIs use `solana-invoke`, e.g. Anchor 0.32, can't be proven yet beyond pure logic). PROVEN needs a passing test that asserts and runs the project's code. With `--save`, the tests and results go to `target/runs/poc-<timestamp>/`. |
+| `--poc RUN.json` | Write and run a proof-of-concept test for each REPORT finding (medium and above), locally in a throwaway copy: Foundry or Hardhat in the project's own suite; Anchor natively in `solana-program-test` (no validator or compiled program; best for logic and state bugs, since tests that need a protocol's full initialization rarely succeed yet). PROVEN needs a passing test that asserts and runs the project's code. With `--save`, the tests and results go to `target/runs/poc-<run>-<timestamp>/`. |
 | `--poc-dir DIR` | Where `--poc` keeps throwaway copies, the shared Cargo build and toolchains (default `target/poc-cache`; several GB for Solana; don't move it once toolchains are installed in it). |
 
 ```bash

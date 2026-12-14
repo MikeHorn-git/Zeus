@@ -39,6 +39,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -298,6 +299,13 @@ def _harness_files(fw: Framework) -> tuple[str, str]:
     spl = _locked_version(root, "anchor-spl")
     if spl:
         deps.append(f'anchor-spl = "={spl}"')
+    # Shared workspace libraries (crates/*): PoCs often need their math or types.
+    for manifest_path in sorted((root / "crates").glob("*/Cargo.toml")):
+        data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        package = data.get("package", {}).get("name")
+        if package:
+            rel = manifest_path.parent.relative_to(root).as_posix()
+            deps.append(f'{package} = {{ path = "../{rel}" }}')
     for package, _lib, rel in programs:
         manifest = tomllib.loads(
             (root / rel / "Cargo.toml").read_text(encoding="utf-8")
@@ -337,8 +345,33 @@ def _harness_files(fw: Framework) -> tuple[str, str]:
     return cargo, lib_rs
 
 
+def _invoke_shim(root: Path) -> tuple[str, str] | None:
+    """A drop-in solana-invoke that CPIs through solana-cpi, or None if unused.
+
+    solana-invoke (used by Anchor 0.32+) calls the CPI syscall directly and
+    panics outside the Solana VM, bypassing the stubs solana-program-test
+    hooks to run CPIs natively. solana-cpi exposes the same four functions
+    with the same types and goes through those stubs.
+    """
+    version = _locked_version(root, "solana-invoke")
+    if not version:
+        return None
+    info = _locked_version(root, "solana-account-info", via="solana-invoke") or "2"
+    cargo = (
+        f'[package]\nname = "solana-invoke"\nversion = "{version}"\n'
+        f'edition = "2021"\n\n[dependencies]\nsolana-cpi = "{info.split(".")[0]}"\n'
+    )
+    lib = (
+        "//! Zeus PoC shim: native CPIs go through solana-cpi's stubs, which\n"
+        "//! solana-program-test intercepts (the real crate panics off-chain).\n"
+        "pub use solana_cpi::{\n"
+        "    invoke, invoke_signed, invoke_signed_unchecked, invoke_unchecked,\n};\n"
+    )
+    return cargo, lib
+
+
 def _setup_anchor(work: Path, fw: Framework) -> None:
-    """Add the zeus-poc crate to the copy's workspace."""
+    """Add the zeus-poc crate to the copy's workspace (and the CPI shim)."""
     cargo, lib_rs = _harness_files(fw)
     crate = work / _HARNESS
     (crate / "src").mkdir(parents=True, exist_ok=True)
@@ -352,6 +385,18 @@ def _setup_anchor(work: Path, fw: Framework) -> None:
         raise RuntimeError(
             "Cargo.toml has no [workspace] members list to add the harness to"
         )
+    shim = _invoke_shim(fw.root)
+    if shim is not None:
+        shim_dir = work / "zeus-poc-shims" / "solana-invoke"
+        (shim_dir / "src").mkdir(parents=True, exist_ok=True)
+        (shim_dir / "Cargo.toml").write_text(shim[0], encoding="utf-8")
+        (shim_dir / "src/lib.rs").write_text(shim[1], encoding="utf-8")
+        entry = 'solana-invoke = { path = "zeus-poc-shims/solana-invoke" }'
+        header = re.compile(r"(?m)^\[patch\.crates-io\][ \t]*$")
+        if header.search(new):
+            new = header.sub(lambda m: f"{m.group(0)}\n{entry}", new, count=1)
+        else:
+            new += f"\n[patch.crates-io]\n{entry}\n"
     root_manifest.write_text(new, encoding="utf-8")
 
 
@@ -520,7 +565,9 @@ def run_poc(run_path: Path, save: bool, runs_dir: Path, poc_dir: Path) -> None:
         f"({fw.name} project at {fw.root}, poc={llm.ROLE_MODELS['poc']})"
     )
     codebase = load_codebase(str(target), meta.get("lang", "solidity"))
-    out_dir = runs_dir / f"poc-{run_path.stem.removeprefix('run-')}"
+    # One folder per --poc run: a rerun never overwrites earlier tests.
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    out_dir = runs_dir / f"poc-{run_path.stem.removeprefix('run-')}-{stamp}"
     results: dict[str, dict] = {}
     for i, f in chosen:
         print(f"\n[{i}] {f.severity.upper()} {f.title}")
