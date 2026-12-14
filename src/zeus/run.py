@@ -62,7 +62,11 @@ findings into one final list with an LLM judge (`zeus/judge.py`'s
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,6 +143,9 @@ _KNOWN_FLAGS = (
     "--upstream",
     "--no-chain",
     "--coverage",
+    "--resume",
+    "--wait",
+    "--no-save",
 )
 
 
@@ -162,7 +169,11 @@ class _Args:
     project the target forks (see zeus/fork.py). no_chain skips the chain
     pass after the judge (see zeus/chain.py). coverage is the --coverage lcov
     report whose untested code the lanes are pointed at (see
-    zeus/coverage.py). save writes the run to target/runs/.
+    zeus/coverage.py). Runs are always saved to target/runs/ (a --specialists
+    run as a checkpoint updated after every stage); no_save deletes the file
+    once the run completes, and save (--save) is kept only so old commands
+    still parse. resume_run is the --resume checkpoint to continue; wait makes
+    a run that reaches the usage limit sleep until it resets and carry on.
     """
 
     target: Path = DEFAULT_TARGET
@@ -183,6 +194,9 @@ class _Args:
     upstream: str | None = None
     no_chain: bool = False
     coverage: Path | None = None
+    resume_run: Path | None = None
+    wait: bool = False
+    no_save: bool = False
     save: bool = False
 
 
@@ -224,7 +238,14 @@ def _parse_args(argv: list[str]) -> _Args:
         elif arg == "--context":
             args.use_context = True
         elif arg == "--save":
-            args.save = True
+            args.save = True  # the default now; kept so old commands parse
+        elif arg == "--no-save":
+            args.no_save = True
+        elif arg == "--wait":
+            args.wait = True
+        elif arg == "--resume":
+            args.resume_run = Path(_flag_value(argv, i, arg, "RUN.json"))
+            i += 1
         elif arg == "--no-trim":
             args.trim = False
         elif arg == "--no-triage":
@@ -337,6 +358,10 @@ def _save_run(
     judge_decisions: list[dict] | None = None,
     fork: ForkView | None = None,
     coverage: CoverageGaps | None = None,
+    path: Path | None = None,
+    status: dict | None = None,
+    context: str | None = None,
+    usage_sessions: list | None = None,
 ) -> Path:
     """Write the findings to target/runs/ as JSON, matching the shape of the
     course's shipped example runs (a _meta block plus a findings array).
@@ -349,18 +374,14 @@ def _save_run(
     as "findings" (null where triage gave none).
 
     The filename is timestamped so it never clobbers run-1.json..run-4.json.
-    Returns the path written, so the caller can print it.
+    `path` overwrites a given file instead: a --specialists run's checkpoint,
+    saved after every stage with `status` (complete or not, which stages are
+    done, each lane's progress, the flags to resume with) and the protocol
+    `context`, so --resume can continue it. usage_sessions keeps the cost of
+    the sessions before a resume. Returns the path written.
     """
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    path = RUNS_DIR / f"run-{stamp}.json"
-    # Two saves in the same second (e.g. a quick --rejudge right after its
-    # source run) would otherwise share a name, and the second would overwrite
-    # the first - possibly the very file being re-judged.
-    n = 1
-    while path.exists():
-        path = RUNS_DIR / f"run-{stamp}-{n}.json"
-        n += 1
+    if path is None:
+        path = _new_run_path()
 
     meta = {
         "note": "Output of zeus, captured as returned (not cherry-picked).",
@@ -382,7 +403,11 @@ def _save_run(
         "coverage": coverage.summary() if coverage else None,
         # What this run's model calls cost, overall and per pipeline stage.
         "usage": {"totals": llm.usage_summary(), "by_role": llm.usage_by_role()},
+        # Complete, or a checkpoint --resume can continue (see run.main).
+        "status": status or {"complete": True},
     }
+    if usage_sessions:
+        meta["usage_sessions"] = usage_sessions
     if rejudged_from is not None:
         meta["rejudged_from"] = str(rejudged_from)
     if triaged_from is not None:
@@ -410,8 +435,63 @@ def _save_run(
         payload["lanes"] = {
             key: [f.model_dump() for f in lane] for key, lane in lanes.items()
         }
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    if context is not None:
+        payload["context"] = context
+    # Write then rename, so a crash mid-write never leaves a torn checkpoint.
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp.replace(path)
     return path
+
+
+def _new_run_path() -> Path:
+    """A fresh timestamped target/runs/run-<UTC>.json that doesn't exist yet."""
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = RUNS_DIR / f"run-{stamp}.json"
+    # Two saves in the same second (e.g. a quick --rejudge right after its
+    # source run) would otherwise share a name, and the second would overwrite
+    # the first - possibly the very file being re-judged.
+    n = 1
+    while path.exists():
+        path = RUNS_DIR / f"run-{stamp}-{n}.json"
+        n += 1
+    return path
+
+
+def _wait_for_reset() -> None:
+    """--wait: sleep until the usage window that stopped the run resets.
+
+    Uses the reset time the CLI reported (llm.blocking_window), plus a minute
+    of margin; 15 minutes if none was reported. The machine is kept awake
+    with systemd-inhibit when available - a suspend would freeze the wait.
+    """
+    blocked = llm.blocking_window()
+    now = time.time()
+    seconds = int(blocked[1] - now) + 60 if blocked and blocked[1] > now else 900
+    until = (
+        datetime.fromtimestamp(now + seconds, tz=UTC)
+        .astimezone()
+        .strftime("%H:%M %a %d %b")
+    )
+    print(
+        f"\n[--wait: sleeping until {until} for the usage window to reset]", flush=True
+    )
+    if shutil.which("systemd-inhibit"):
+        subprocess.run(
+            [
+                "systemd-inhibit",
+                "--what=sleep",
+                "--why=zeus --wait",
+                "sleep",
+                str(seconds),
+            ],
+            check=False,
+        )
+    else:
+        time.sleep(seconds)
+    llm.clear_rate_limits()
+    print("[--wait: resuming]\n", flush=True)
 
 
 def _load_run(
@@ -502,7 +582,9 @@ def main() -> None:
     target, lang, trim = args.target, args.lang, args.trim
     use_context, loop_rounds = args.use_context, args.loop_rounds
     specialist_rounds, patience = args.specialist_rounds, args.patience
-    rejudge, triage_run, save = args.rejudge, args.triage_run, args.save
+    rejudge, triage_run = args.rejudge, args.triage_run
+    # Runs are always saved; --no-save deletes the file once the run completes.
+    save = not args.no_save
 
     # --poc RUN.json: prove a saved run's reportable findings (see zeus/poc.py).
     if args.poc_dir is not None and args.poc_run is None:
@@ -511,6 +593,51 @@ def main() -> None:
     if args.poc_run is not None:
         run_poc(args.poc_run, save, RUNS_DIR, args.poc_dir or POC_DIR)
         return
+
+    # --resume RUN.json: continue a --specialists run from its checkpoint, with
+    # the flags it was started with. Only the stages (and lane rounds) not done
+    # yet run; see the checkpoint helpers further down.
+    resume_payload: dict | None = None
+    if args.resume_run is not None:
+        if (
+            specialist_rounds is not None
+            or loop_rounds is not None
+            or use_context
+            or rejudge is not None
+            or triage_run is not None
+        ):
+            print(
+                "error: --resume continues a saved run with its own flags; drop "
+                "--specialists, --loop, --context, --rejudge and --triage.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        try:
+            resume_payload = json.loads(args.resume_run.read_text())
+            meta = resume_payload["_meta"]
+            status = meta.get("status") or {}
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            print(f"error: cannot read {args.resume_run}: {err}", file=sys.stderr)
+            sys.exit(2)
+        if status.get("complete", True):
+            print(
+                f"error: {args.resume_run} is complete; nothing to resume.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        saved = status.get("args", {})
+        target, lang = Path(meta["target"]), meta["lang"]
+        trim = meta.get("trimmed", True)
+        specialist_rounds = saved.get("rounds", _DEFAULT_SPECIALIST_ROUNDS)
+        patience = saved.get("patience", _DEFAULT_PATIENCE)
+        args.upstream = saved.get("upstream")
+        args.coverage = Path(saved["coverage"]) if saved.get("coverage") else None
+        args.full_judge = saved.get("full_judge", False)
+        args.no_chain = saved.get("no_chain", False)
+        args.no_triage = saved.get("no_triage", False)
+        args.scope_ref = saved.get("scope")
+        done = ", ".join(status.get("stages", [])) or "nothing yet"
+        print(f"Resuming {args.resume_run} (done: {done})")
 
     # --rejudge (re-run only the judge, over a saved run's lanes) and --triage
     # (re-run only triage, over a saved run's judged findings) both start from
@@ -697,6 +824,106 @@ def main() -> None:
     # anything, was gathered before the limit was hit.
     findings: list[Finding] = []
     judge_skipped = False
+    verdicts: list[TriageVerdict | None] | None = None
+
+    # A --specialists run keeps a checkpoint: the run file, rewritten after
+    # the context, every lane round, the judge, the chain pass and triage,
+    # marked incomplete until the end. A usage limit (or the auto-pause
+    # threshold, llm.PAUSE_AT), a crash or a suspend then loses nothing, and
+    # --resume continues from it. stages lists what is done; lane_progress
+    # each lane's rounds done and why it stopped.
+    ckpt_path: Path | None = None
+    stages: set[str] = set()
+    lane_progress: dict[str, dict] = {}
+    live_lanes: dict[str, list[Finding]] = {}
+    context_text: str | None = None
+    usage_sessions: list = []
+    ckpt_lock = threading.Lock()
+    if resume_payload is not None:
+        ckpt_path = args.resume_run
+        status = resume_payload["_meta"]["status"]
+        stages = set(status.get("stages", []))
+        lane_progress = {
+            k: dict(v) for k, v in status.get("lanes_progress", {}).items()
+        }
+        live_lanes = {
+            k: [Finding(**f) for f in v]
+            for k, v in (resume_payload.get("lanes") or {}).items()
+        }
+        context_text = resume_payload.get("context")
+        usage_sessions = [
+            *resume_payload["_meta"].get("usage_sessions", []),
+            resume_payload["_meta"].get("usage"),
+        ]
+        if codebase_sha256 != resume_payload["_meta"].get("codebase_sha256"):
+            print(
+                "warning: the code under the target changed since the checkpoint; "
+                "the remaining stages see different code than the finished ones."
+            )
+    elif specialist_rounds is not None:
+        ckpt_path = _new_run_path()
+
+    def checkpoint(complete: bool = False, agent_label: str | None = None) -> None:
+        if ckpt_path is None:
+            return
+        with ckpt_lock:
+            _save_run(
+                findings,
+                target,
+                len(codebase),
+                agent_label
+                or f"zeus.orchestrator.run_specialists_parallel ({specialist_rounds} "
+                f"rounds/lane, patience {patience}) + judge [checkpoint]",
+                lang,
+                trim,
+                codebase_sha256,
+                lanes=lanes if lanes is not None else dict(live_lanes),
+                full_judge=args.full_judge,
+                triage=verdicts,
+                scope=program_scope,
+                judge_decisions=judge_decisions,
+                fork=fork_view,
+                coverage=gaps,
+                path=ckpt_path,
+                status={
+                    "complete": complete,
+                    "stages": sorted(stages),
+                    "lanes_progress": lane_progress,
+                    "args": {
+                        "rounds": specialist_rounds,
+                        "patience": patience,
+                        "upstream": args.upstream,
+                        "coverage": str(args.coverage) if args.coverage else None,
+                        "full_judge": args.full_judge,
+                        "no_chain": args.no_chain,
+                        "no_triage": args.no_triage,
+                        "scope": args.scope_ref,
+                    },
+                },
+                context=context_text,
+                usage_sessions=[u for u in usage_sessions if u] or None,
+            )
+
+    def pause_or_wait(stage: str, err: Exception) -> None:
+        """The usage limit stopped `stage`: with --wait, sleep until the window
+        resets and return so the caller retries; otherwise save the checkpoint,
+        say how to resume, and exit."""
+        if args.wait:
+            print(f"[usage limit before {stage}: {err}]")
+            _wait_for_reset()
+            return
+        checkpoint()
+        print(
+            f"\n[paused before {stage} - usage limit: {err}]\n"
+            f"Everything done so far is saved in {ckpt_path}.\n"
+            f"Usage: {llm.budget_line()}\n"
+            f"Resume once the window resets:\n  uv run zeus --resume {ckpt_path}\n"
+            "(add --wait to sleep until the reset and carry on automatically)"
+        )
+        print()
+        print(llm.format_usage())
+        sys.exit(0)
+
     # Pre-judge lane findings, saved with the run so it can be re-judged.
     lanes: dict[str, list[Finding]] | None = None
     # What the judge did with each lane finding (see judge._decisions_report).
@@ -730,49 +957,112 @@ def main() -> None:
             )
         elif specialist_rounds is not None:
             print(f"Loaded {len(codebase):,} chars.")
-            print("Building protocol context (Module 2's build_context)...")
-            context = build_context(codebase)
-            print(f"Context built ({len(context):,} chars).\n")
-            n_specialists = len(specialists_for(lang))
-            print(
-                f"Fanning out {n_specialists} {lang} specialist(s) + the general "
-                f"hunter, {specialist_rounds} round(s) each (Module 3's "
-                "run_specialists_parallel)..."
-            )
-            print("Each lane prints a line per round as it finishes.\n")
-            findings_by_lane = run_specialists_parallel(
-                (gaps.note + "\n" if gaps else "")
-                + (fork_view.blob if fork_view else codebase),
-                context,
-                lang,
-                rounds=specialist_rounds,
-                patience=patience,
-            )
-            lanes = findings_by_lane
-            # The raw, un-reconciled pool from every lane. This is the safety
-            # net: if the judge can't run, these are what we keep rather than
-            # losing the whole run's work.
-            pooled = [f for lane in findings_by_lane.values() for f in lane]
-            print(
-                "\nReconciling pooled findings with the judge (Module 3's "
-                "judge_findings)...\n"
-            )
-            try:
-                findings, judge_decisions = judge_findings(
-                    findings_by_lane, codebase, full_codebase=args.full_judge
-                )
-                _print_judge_decisions(judge_decisions, len(findings))
-            except llm.UsageLimitError as err:
-                # The lanes already ran; only the judge hit the limit. Keep the
-                # pooled findings (lightly de-duped) instead of crashing and
-                # discarding ~everything the lanes found.
-                judge_skipped = True
-                findings = _dedup(pooled)
+            if "context" in stages and context_text:
+                context = context_text
                 print(
-                    f"[usage limit hit at the judge step — skipping reconciliation "
-                    f"and keeping {len(findings)} raw finding(s) from the lanes "
-                    f"(may contain duplicates the judge would have merged)]\n{err}\n"
+                    f"Context restored from the checkpoint ({len(context):,} chars).\n"
                 )
+            else:
+                print("Building protocol context (Module 2's build_context)...")
+                while True:
+                    try:
+                        context = build_context(codebase)
+                        break
+                    except llm.UsageLimitError as err:
+                        pause_or_wait("the context summary", err)
+                context_text = context
+                stages.add("context")
+                checkpoint()
+                print(f"Context built ({len(context):,} chars).")
+                print(f"Usage: {llm.budget_line()}\n")
+                if any(
+                    (w.get("utilization") or 0) >= 0.8
+                    for w in llm.rate_limits().values()
+                ):
+                    print(
+                        "warning: a usage window is already 80%+ full; the run will "
+                        f"probably pause partway (at {llm.PAUSE_AT:.0%}) - "
+                        "it can be resumed with --resume.\n"
+                    )
+            if "lanes" in stages:
+                findings_by_lane = live_lanes
+                print(
+                    "Lanes restored from the checkpoint: "
+                    + ", ".join(f"{k} {len(v)}" for k, v in live_lanes.items())
+                    + "\n"
+                )
+            else:
+                n_specialists = len(specialists_for(lang))
+                print(
+                    f"Fanning out {n_specialists} {lang} specialist(s) + the general "
+                    f"hunter, {specialist_rounds} round(s) each (Module 3's "
+                    "run_specialists_parallel)..."
+                )
+                print("Each lane prints a line per round as it finishes.\n")
+                lane_resume = {
+                    k: {"findings": live_lanes.get(k, []), **st}
+                    for k, st in lane_progress.items()
+                } or None
+
+                def on_round(key: str, found: list[Finding], state: dict) -> None:
+                    # state IS lane_progress[key] (shared with the lane's loop,
+                    # which keeps updating it), so only the findings are copied.
+                    live_lanes[key] = list(found)
+                    checkpoint()
+
+                while True:
+                    findings_by_lane = run_specialists_parallel(
+                        (gaps.note + "\n" if gaps else "")
+                        + (fork_view.blob if fork_view else codebase),
+                        context,
+                        lang,
+                        rounds=specialist_rounds,
+                        patience=patience,
+                        resume=lane_resume,
+                        progress=lane_progress,
+                        on_round=on_round,
+                    )
+                    live_lanes.update(findings_by_lane)
+                    cut = [
+                        k
+                        for k, st in lane_progress.items()
+                        if st.get("stopped") == "limit"
+                    ]
+                    if not cut:
+                        break
+                    lane_resume = {
+                        k: {"findings": live_lanes.get(k, []), **st}
+                        for k, st in lane_progress.items()
+                    }
+                    pause_or_wait(
+                        f"lane(s) {', '.join(cut)} finish",
+                        llm.UsageLimitError(llm.budget_line()),
+                    )
+                stages.add("lanes")
+                checkpoint()
+            lanes = findings_by_lane
+            if "judge" in stages:
+                findings = [Finding(**f) for f in resume_payload.get("findings", [])]
+                judge_decisions = resume_payload.get("judge_decisions")
+                print(
+                    f"Judged findings restored from the checkpoint: {len(findings)}.\n"
+                )
+            else:
+                print(
+                    "\nReconciling pooled findings with the judge (Module 3's "
+                    "judge_findings)...\n"
+                )
+                while True:
+                    try:
+                        findings, judge_decisions = judge_findings(
+                            findings_by_lane, codebase, full_codebase=args.full_judge
+                        )
+                        break
+                    except llm.UsageLimitError as err:
+                        pause_or_wait("the judge", err)
+                _print_judge_decisions(judge_decisions, len(findings))
+                stages.add("judge")
+                checkpoint()
         elif loop_rounds is not None:
             print(f"Loaded {len(codebase):,} chars.")
             print("Building protocol context (Module 2's build_context)...\n")
@@ -837,16 +1127,22 @@ def main() -> None:
         and not judge_skipped
         and len(findings) >= 2
         and (specialist_rounds is not None or rejudge is not None)
+        and "chain" not in stages
     ):
         print(
             f"Looking for chains among {len(findings)} finding(s) "
             f"(chain={llm.ROLE_MODELS['chain']})..."
         )
-        try:
-            chains = chain_findings(findings, codebase)
-        except llm.UsageLimitError as err:
-            print(f"[usage limit hit at the chain pass — skipping it] {err}")
-            chains = []
+        while True:
+            try:
+                chains = chain_findings(findings, codebase)
+                break
+            except llm.UsageLimitError as err:
+                if ckpt_path is None:
+                    print(f"[usage limit hit at the chain pass — skipping it] {err}")
+                    chains = []
+                    break
+                pause_or_wait("the chain pass", err)
         for c in chains:
             print(
                 f"  [chain] {c.severity.upper()} {c.title[:80]} = {' + '.join(c.combines)}"
@@ -854,6 +1150,9 @@ def main() -> None:
         print(f"[chain] {len(chains)} combination(s) found\n")
         findings += chains
         agent += " + chain"
+    if ckpt_path is not None and "chain" not in stages:
+        stages.add("chain")
+        checkpoint()
 
     # Sort worst-first so the scariest thing is at the top.
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
@@ -862,7 +1161,6 @@ def main() -> None:
     # it?". It runs wherever a judge ran - --specialists, --rejudge - and is
     # the whole point of --triage. Not after a skipped judge: raw pooled lane
     # findings aren't worth a whole-codebase call until they're reconciled.
-    verdicts: list[TriageVerdict | None] | None = None
     triage_on = not args.no_triage and not judge_skipped
     if (
         triage_on
@@ -874,10 +1172,17 @@ def main() -> None:
             f"(triage={llm.ROLE_MODELS['triage']}"
             f"{', scope: ' + program_scope.name if program_scope else ''})...\n"
         )
-        try:
-            verdicts = triage_findings(findings, codebase, rules)
-        except llm.UsageLimitError as err:
-            print(f"[usage limit hit at triage — showing findings untriaged] {err}\n")
+        while True:
+            try:
+                verdicts = triage_findings(findings, codebase, rules)
+                break
+            except llm.UsageLimitError as err:
+                if ckpt_path is None:
+                    print(
+                        f"[usage limit hit at triage — showing findings untriaged] {err}\n"
+                    )
+                    break
+                pause_or_wait("triage", err)
         if verdicts is not None:
             agent += " + triage" if triage_run is None else ""
             # REPORT first, then DOWNGRADE, then DROP, untriaged last; within
@@ -913,7 +1218,15 @@ def main() -> None:
     # score your own run against target/GROUND_TRUTH.md, as Step 3 describes.
     # A judge-skipped run auto-saves even without --save: the whole point of the
     # fallback is not to lose the work, so the findings always land on disk.
-    if save or judge_skipped:
+    if ckpt_path is not None:
+        stages.update({"context", "lanes", "judge", "chain", "triage"})
+        checkpoint(complete=True, agent_label=agent)
+        if save:
+            print(f"\nSaved {len(findings)} finding(s) to {ckpt_path}")
+        else:
+            ckpt_path.unlink(missing_ok=True)
+            print("\n(--no-save: the run's file was deleted)")
+    elif save or judge_skipped:
         path = _save_run(
             findings,
             target,

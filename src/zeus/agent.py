@@ -306,8 +306,18 @@ def find_bugs_loop(
     rounds: int = 5,
     patience: int = 2,
     label: str | None = None,
+    start_round: int = 1,
+    prior: list[Finding] | None = None,
+    progress: dict | None = None,
+    on_round=None,
 ) -> list[Finding]:
     """Run find_bugs_with_context in a loop, excluding what earlier rounds found.
+
+    start_round / prior resume a lane that stopped early (see run.py --resume):
+    rounds before start_round are not rerun and their findings, `prior`, are
+    excluded as usual. `progress`, if given, is updated after every round with
+    {"rounds_done": n, "stopped": "done" | "patience" | "limit"}, and
+    on_round(findings, progress) is called after every round (checkpoints).
 
     Args:
         codebase: the concatenated .sol source (see codebase.load_codebase).
@@ -327,13 +337,15 @@ def find_bugs_loop(
         that find nothing new contribute nothing — this is expected, not an
         error, once the codebase's evidence-backed bugs run out.
     """
-    all_findings: list[Finding] = []
+    all_findings: list[Finding] = list(prior or [])
     empty_streak = 0
     # Every round is a long, otherwise-silent model call, so each one reports
     # as it finishes - a fan-out run would otherwise look stuck on this lane.
     prefix = f"  [{label}] " if label else "  "
+    state = progress if progress is not None else {}
+    state.update(rounds_done=start_round - 1, stopped="done")
 
-    for round_idx in range(rounds):
+    for round_idx in range(start_round - 1, rounds):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
         if already_found:
             user_prompt = EXCLUSION_USER_PROMPT_TEMPLATE.format(
@@ -357,6 +369,7 @@ def find_bugs_loop(
                 f"{len(all_findings)} finding(s) kept: {err}",
                 flush=True,
             )
+            state["stopped"] = "limit"
             break
 
         # An unparseable reply counts as an empty round (no `continue`), so it
@@ -386,8 +399,14 @@ def find_bugs_loop(
             flush=True,
         )
 
+        state["rounds_done"] = round_idx + 1
         empty_streak = 0 if len(all_findings) > before else empty_streak + 1
-        if patience and empty_streak >= patience and round_idx + 1 < rounds:
+        stop = patience and empty_streak >= patience and round_idx + 1 < rounds
+        if stop:
+            state["stopped"] = "patience"
+        if on_round is not None:
+            on_round(all_findings, state)
+        if stop:
             print(
                 f"{prefix}{empty_streak} empty round(s) in a row — stopping early, "
                 f"saving {rounds - round_idx - 1} round(s)",

@@ -55,6 +55,9 @@ def run_specialists_parallel(
     lang: str,
     rounds: int = _DEFAULT_LANE_ROUNDS,
     patience: int = 2,
+    resume: dict[str, dict] | None = None,
+    progress: dict[str, dict] | None = None,
+    on_round=None,
 ) -> dict[str, list[Finding]]:
     """Run the specialists for `lang` AND the general hunter concurrently, one
     batch, each one looped for `rounds` rounds internally.
@@ -78,6 +81,16 @@ def run_specialists_parallel(
             nothing new (0 disables) - see find_bugs_loop. Lanes stop
             independently: a dried-up lane quits while productive ones go on.
 
+        resume: from a checkpoint (see run.py --resume), per lane key:
+            {"findings": [Finding], "rounds_done": n, "stopped": reason}. A
+            lane that finished (all rounds, or stopped for patience) is not
+            rerun; any other lane continues from round rounds_done + 1.
+        progress: filled per lane key with {"rounds_done", "stopped"}, where
+            stopped is "done", "patience", "limit" (usage limit or pause) or
+            "error" (the lane raised).
+        on_round: called as on_round(key, findings, state) after every round
+            of every lane, from the lanes' threads (for checkpoints).
+
     Returns:
         A dict mapping each lane's key to its list of Finding objects: the
         specialist keys for `lang`, plus GENERAL_HUNTER_KEY. Deliberately NOT
@@ -87,8 +100,33 @@ def run_specialists_parallel(
         judge always sees every lane that ran.
     """
     findings_by_specialist: dict[str, list[Finding]] = {}
+    progress = progress if progress is not None else {}
+    resume = resume or {}
 
     lanes = specialists_for(lang)
+    keys = [specialist["key"] for specialist in lanes] + [GENERAL_HUNTER_KEY]
+
+    def finished(state: dict) -> bool:
+        return state.get("stopped") == "patience" or (
+            state.get("stopped") == "done" and state.get("rounds_done", 0) >= rounds
+        )
+
+    def lane_kwargs(key: str) -> dict:
+        saved = resume.get(key, {})
+        progress[key] = {
+            "rounds_done": saved.get("rounds_done", 0),
+            "stopped": saved.get("stopped", "done"),
+        }
+        return {
+            "start_round": saved.get("rounds_done", 0) + 1,
+            "prior": saved.get("findings", []),
+            "progress": progress[key],
+            "on_round": (
+                (lambda found, state, key=key: on_round(key, found, state))
+                if on_round
+                else None
+            ),
+        }
 
     # One worker per lane — the language's specialists plus the general hunter,
     # each a long-lived thread (each runs `rounds` sequential calls, not one),
@@ -97,29 +135,42 @@ def run_specialists_parallel(
     # the specialists' extra coverage from costing extra wall-clock time -
     # total fan-out time is bounded by the slowest lane's `rounds` calls, not
     # the sum of all lanes' calls.
-    total_lanes = len(lanes) + 1
-    with ThreadPoolExecutor(max_workers=total_lanes) as executor:
-        future_to_key = {
-            executor.submit(
-                run_specialist_loop,
-                codebase,
-                context,
-                specialist["key"],
-                rounds,
-                patience,
-            ): specialist["key"]
-            for specialist in lanes
-        }
-        future_to_key[
-            executor.submit(
-                find_bugs_loop,
-                codebase,
-                context,
-                rounds,
-                patience,
-                label=GENERAL_HUNTER_KEY,
-            )
-        ] = GENERAL_HUNTER_KEY
+    future_to_key = {}
+    with ThreadPoolExecutor(max_workers=len(keys)) as executor:
+        for key in keys:
+            saved = resume.get(key)
+            if saved and finished(saved):
+                # Finished before the checkpoint: keep its findings, no calls.
+                findings_by_specialist[key] = list(saved.get("findings", []))
+                progress[key] = {
+                    "rounds_done": saved.get("rounds_done", 0),
+                    "stopped": saved.get("stopped"),
+                }
+                print(
+                    f"  [{key}] already finished - {len(findings_by_specialist[key])} finding(s)"
+                )
+                continue
+            if key == GENERAL_HUNTER_KEY:
+                future = executor.submit(
+                    find_bugs_loop,
+                    codebase,
+                    context,
+                    rounds,
+                    patience,
+                    label=GENERAL_HUNTER_KEY,
+                    **lane_kwargs(key),
+                )
+            else:
+                future = executor.submit(
+                    run_specialist_loop,
+                    codebase,
+                    context,
+                    key,
+                    rounds,
+                    patience,
+                    **lane_kwargs(key),
+                )
+            future_to_key[future] = key
 
         # as_completed, not submission order, so each lane announces itself
         # the moment it's done instead of waiting behind a slower one.
@@ -134,9 +185,13 @@ def run_specialists_parallel(
             except Exception as err:  # noqa: BLE001
                 # A single lane crashing (bad JSON, API error, whatever)
                 # should not take down the other five. Say so and move on with
-                # an empty list for that lane — same "degrade, don't crash"
-                # posture as the parse failures in agent.py.
+                # what it had before (or an empty list) — same "degrade, don't
+                # crash" posture as the parse failures in agent.py. Marked
+                # "error", so --resume reruns it.
                 print(f"[lane '{key}' failed — continuing without it] {err}")
-                findings_by_specialist[key] = []
+                findings_by_specialist[key] = list(
+                    resume.get(key, {}).get("findings", [])
+                )
+                progress[key]["stopped"] = "error"
 
     return findings_by_specialist

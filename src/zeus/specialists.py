@@ -774,6 +774,10 @@ def run_specialist_loop(
     specialist_key: str,
     rounds: int = 5,
     patience: int = 2,
+    start_round: int = 1,
+    prior: list[Finding] | None = None,
+    progress: dict | None = None,
+    on_round=None,
 ) -> list[Finding]:
     """Run one specialist in a self-excluding loop, same shape as
     agent.find_bugs_loop: each round after the first is told what earlier
@@ -791,6 +795,8 @@ def run_specialist_loop(
         patience: stop the lane once this many rounds in a row add no new
             finding; 0 disables it. Same rule as agent.find_bugs_loop: an empty
             round leaves the prompt unchanged, so repeats rarely pay.
+        start_round, prior, progress, on_round: resume and progress
+            reporting, exactly as in agent.find_bugs_loop.
 
     Returns:
         The concatenation of every round's findings, in round order.
@@ -807,10 +813,12 @@ def run_specialist_loop(
     system_prompt, plain_template = _PROMPTS[specialist_key]
     _, exclusion_template = _EXCLUSION_PROMPTS[specialist_key]
 
-    all_findings: list[Finding] = []
+    all_findings: list[Finding] = list(prior or [])
     empty_streak = 0
+    state = progress if progress is not None else {}
+    state.update(rounds_done=start_round - 1, stopped="done")
 
-    for round_no in range(1, rounds + 1):
+    for round_no in range(start_round, rounds + 1):
         already_found = "\n".join(f"- {f.title}: {f.description}" for f in all_findings)
         if already_found:
             user_prompt = exclusion_template.format(
@@ -834,6 +842,7 @@ def run_specialist_loop(
                 f"{len(all_findings)} finding(s) kept: {err}",
                 flush=True,
             )
+            state["stopped"] = "limit"
             break
 
         data = None
@@ -864,8 +873,14 @@ def run_specialist_loop(
             flush=True,
         )
 
+        state["rounds_done"] = round_no
         empty_streak = 0 if len(all_findings) > before else empty_streak + 1
-        if patience and empty_streak >= patience and round_no < rounds:
+        stop = patience and empty_streak >= patience and round_no < rounds
+        if stop:
+            state["stopped"] = "patience"
+        if on_round is not None:
+            on_round(all_findings, state)
+        if stop:
             print(
                 f"  [{specialist_key}] {empty_streak} empty round(s) in a row — "
                 f"stopping early, saving {rounds - round_no} round(s)",
