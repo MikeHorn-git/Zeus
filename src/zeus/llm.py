@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import threading
+from datetime import UTC, datetime
 
 # Which Claude model the CLI should use. These are Claude Code model aliases
 # ("sonnet", "opus", "haiku") or a full model id. Sonnet is the default: it has
@@ -208,6 +209,119 @@ class UsageLimitError(RuntimeError):
     """
 
 
+class LimitNearError(UsageLimitError):
+    """A call was not started: the subscription window is nearly used up.
+
+    Raised before a call (see _check_budget) once the 5-hour or 7-day window
+    reported by the CLI is at or above PAUSE_AT, so a run pauses cleanly at a
+    stage boundary instead of being cut off mid-call. A subclass of
+    UsageLimitError, so every "stop and keep what we have" path handles it.
+    """
+
+
+# Stop starting new calls once a usage window is this full (0-1). The CLI
+# reports utilization after each call, in steps, and one large call can still
+# overshoot, hence a margin below 100%.
+PAUSE_AT = float(os.environ.get("ZEUS_PAUSE_AT", "0.95"))
+
+# The latest usage-window state the CLI reported: {"five_hour": {"utilization":
+# 0.73, "resetsAt": 1797268800, "status": "allowed"}, "seven_day": {...}}.
+# Empty until the first call of the process returns.
+_rate_lock = threading.Lock()
+_RATE_LIMITS: dict[str, dict] = {}
+
+_WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "7-day"}
+
+
+def rate_limits() -> dict[str, dict]:
+    """A copy of the latest usage-window state the CLI reported."""
+    with _rate_lock:
+        return {k: dict(v) for k, v in _RATE_LIMITS.items()}
+
+
+def clear_rate_limits() -> None:
+    """Forget the reported windows (after --wait slept through a reset)."""
+    with _rate_lock:
+        _RATE_LIMITS.clear()
+
+
+def _record_rate_limits(info: dict) -> None:
+    windows = info.get("unifiedWindows")
+    if not isinstance(windows, dict):
+        return
+    with _rate_lock:
+        for name, window in windows.items():
+            if isinstance(window, dict):
+                _RATE_LIMITS[name] = window
+
+
+def _clock(ts: float | None) -> str:
+    if not ts:
+        return "unknown"
+    # Shown in local time (the reset times the CLI prints are local too).
+    return datetime.fromtimestamp(ts, tz=UTC).astimezone().strftime("%H:%M %a %d %b")
+
+
+def budget_line() -> str:
+    """e.g. '5-hour window: 73% used (resets 18:20 Mon 14 Dec); 7-day: 28%'."""
+    limits = rate_limits()
+    parts = []
+    for key, name in _WINDOW_NAMES.items():
+        w = limits.get(key)
+        if w and isinstance(w.get("utilization"), (int, float)):
+            parts.append(
+                f"{name} window {w['utilization']:.0%} used (resets {_clock(w.get('resetsAt'))})"
+            )
+    return "; ".join(parts) if parts else "usage windows not reported yet"
+
+
+def blocking_window() -> tuple[str, float] | None:
+    """(window name, reset timestamp) of a window at or over PAUSE_AT, if any."""
+    for key, w in rate_limits().items():
+        used = w.get("utilization")
+        if isinstance(used, (int, float)) and (
+            used >= PAUSE_AT or w.get("status") == "rejected"
+        ):
+            return _WINDOW_NAMES.get(key, key), float(w.get("resetsAt") or 0)
+    return None
+
+
+def _check_budget() -> None:
+    """Refuse to start a call once a usage window is at or over PAUSE_AT."""
+    blocked = blocking_window()
+    if blocked:
+        name, reset = blocked
+        raise LimitNearError(
+            f"the {name} usage window is at {PAUSE_AT:.0%} or more "
+            f"(resets {_clock(reset)}); pausing before the next call"
+        )
+
+
+def _parse_stream(text: str) -> dict | None:
+    """The result envelope of a stream-json reply; records rate-limit events.
+
+    stream-json prints one JSON object per line: an init event, the messages,
+    a rate_limit_event with the subscription's usage windows, and a final
+    "result" event that has the same shape json mode's single envelope had.
+    """
+    envelope = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "rate_limit_event":
+            _record_rate_limits(event.get("rate_limit_info") or {})
+        elif event.get("type") == "result":
+            envelope = event
+    return envelope
+
+
 def _looks_like_usage_limit(envelope: dict) -> bool:
     """True if a CLI JSON envelope describes a usage/rate-limit rejection."""
     if envelope.get("api_error_status") == 429:
@@ -336,7 +450,7 @@ def format_usage() -> str:
     """A short, human-readable usage report for the end of a run."""
     t = usage_summary()
     if t["calls"] == 0:
-        return "No model calls recorded."
+        return "No model calls recorded.\n  usage:            " + budget_line()
     billable_in = t["input_tokens"] + t["cache_creation_input_tokens"]
     lines = [
         "=== token usage ===",
@@ -382,6 +496,7 @@ def format_usage() -> str:
             f"${r['cost_usd']:.4f} ({100 * r['cost_usd'] / total_cost:.0f}%) "
             f"[{', '.join(r['models'])}]"
         )
+    lines.append(f"  usage:            {budget_line()}")
     return "\n".join(lines)
 
 
@@ -406,6 +521,7 @@ def complete(
     Raises:
         ValueError: if role is not a key of ROLE_MODELS.
     """
+    _check_budget()
     if role not in ROLE_MODELS:
         known = ", ".join(ROLE_MODELS)
         raise ValueError(f"Unknown role {role!r}. Known roles: {known}")
@@ -445,8 +561,12 @@ def complete(
     cmd = [
         CLAUDE_BIN,
         "--print",
+        # stream-json (one event per line, --verbose required) rather than
+        # json: it also carries a rate_limit_event with the subscription's
+        # 5-hour and 7-day utilization, which drives auto-pause (PAUSE_AT).
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--model",
         model,
         "--system-prompt",
@@ -479,20 +599,19 @@ def complete(
         # non-zero exit (a 429 does exactly this). Recognise a usage-limit
         # rejection as its own error so callers can keep partial results,
         # rather than dumping the whole envelope as a generic failure.
-        envelope = _try_parse_envelope(proc.stdout)
+        envelope = _parse_stream(proc.stdout) or _try_parse_envelope(proc.stdout)
         if envelope is not None and _looks_like_usage_limit(envelope):
             raise UsageLimitError(_usage_limit_message(envelope))
         # Otherwise the CLI prints its own diagnostics to stderr; surface them.
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"The '{CLAUDE_BIN}' CLI exited with an error:\n{detail}")
 
-    # The envelope is a single JSON object. The reply text is in "result";
-    # is_error flags a model/tool failure even when the process exited 0.
-    try:
-        envelope = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    # The "result" event carries the reply text in "result"; is_error flags a
+    # model/tool failure even when the process exited 0.
+    envelope = _parse_stream(proc.stdout)
+    if envelope is None:
         raise RuntimeError(
-            "Could not parse the CLI's JSON envelope. First 500 chars:\n"
+            "Could not find the CLI's result event. First 500 chars:\n"
             f"{proc.stdout[:500]}"
         )
 
