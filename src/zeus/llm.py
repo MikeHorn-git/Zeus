@@ -67,6 +67,7 @@ ROLE_MODELS = {
         "judge": MODEL,
         "chain": MODEL,
         "triage": MODEL,
+        "poc": MODEL,
     }.items()
 }
 
@@ -91,6 +92,7 @@ ROLE_EFFORTS = {
         "judge": "",
         "chain": "",
         "triage": "",
+        "poc": "",
     }.items()
 }
 for _role, _effort in ROLE_EFFORTS.items():

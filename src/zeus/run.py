@@ -76,6 +76,7 @@ from .coverage import CoverageError, CoverageGaps, find_gaps
 from .fork import ForkError, ForkView, focus
 from .judge import judge_findings
 from .orchestrator import run_specialists_parallel
+from .poc import run_poc
 from .schema import Finding, TriageVerdict
 from .scope import Scope, ScopeError, build_rules, find_scope, parse_scope_ref
 from .specialists import specialists_for
@@ -94,6 +95,8 @@ DEFAULT_TARGET = _REPO_ROOT / "target" / "src"
 
 # Where --save writes, next to the course's shipped example runs. target/ is
 # gitignored, so saved runs never end up in a commit.
+# PoC throwaway copies, shared build cache and toolchains (--poc-dir).
+POC_DIR = _REPO_ROOT / "target" / "poc-cache"
 RUNS_DIR = _REPO_ROOT / "target" / "runs"
 
 # Order severities worst-first when we print.
@@ -128,6 +131,8 @@ _KNOWN_FLAGS = (
     "--save",
     "--rejudge",
     "--triage",
+    "--poc",
+    "--poc-dir",
     "--scope",
     "--no-triage",
     "--full-judge",
@@ -170,6 +175,8 @@ class _Args:
     trim: bool = True
     rejudge: Path | None = None
     triage_run: Path | None = None
+    poc_run: Path | None = None
+    poc_dir: Path | None = None
     scope_ref: str | None = None
     no_triage: bool = False
     full_judge: bool = False
@@ -236,6 +243,12 @@ def _parse_args(argv: list[str]) -> _Args:
             i += 1
         elif arg == "--rejudge":
             args.rejudge = Path(_flag_value(argv, i, arg, run_example))
+            i += 1
+        elif arg == "--poc-dir":
+            args.poc_dir = Path(_flag_value(argv, i, arg, "DIR"))
+            i += 1
+        elif arg == "--poc":
+            args.poc_run = Path(_flag_value(argv, i, arg, run_example))
             i += 1
         elif arg == "--triage":
             args.triage_run = Path(_flag_value(argv, i, arg, run_example))
@@ -490,6 +503,14 @@ def main() -> None:
     use_context, loop_rounds = args.use_context, args.loop_rounds
     specialist_rounds, patience = args.specialist_rounds, args.patience
     rejudge, triage_run, save = args.rejudge, args.triage_run, args.save
+
+    # --poc RUN.json: prove a saved run's reportable findings (see zeus/poc.py).
+    if args.poc_dir is not None and args.poc_run is None:
+        print("error: --poc-dir only goes with --poc.", file=sys.stderr)
+        sys.exit(2)
+    if args.poc_run is not None:
+        run_poc(args.poc_run, save, RUNS_DIR, args.poc_dir or POC_DIR)
+        return
 
     # --rejudge (re-run only the judge, over a saved run's lanes) and --triage
     # (re-run only triage, over a saved run's judged findings) both start from

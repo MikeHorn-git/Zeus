@@ -64,6 +64,8 @@ Re-run one step of a run saved with `--save`, without hunting again:
 | --- | --- |
 | `--rejudge RUN.json` | Run only the judge on the saved lane findings, e.g. to compare judge models. |
 | `--triage RUN.json` | Run only triage on the saved judged findings, optionally with `--scope immunefi`. |
+| `--poc RUN.json` | Write and run a proof-of-concept test for each REPORT finding (medium and above), locally in a throwaway copy: Foundry or Hardhat in the project's own suite; Anchor natively in `solana-program-test` (no validator; programs whose CPIs use `solana-invoke`, e.g. Anchor 0.32, can't be proven yet beyond pure logic). PROVEN needs a passing test that asserts and runs the project's code. With `--save`, the tests and results go to `target/runs/poc-<timestamp>/`. |
+| `--poc-dir DIR` | Where `--poc` keeps throwaway copies, the shared Cargo build and toolchains (default `target/poc-cache`; several GB for Solana; don't move it once toolchains are installed in it). |
 
 ```bash
 ZEUS_MODEL_JUDGE=fable uv run zeus --rejudge target/runs/run-<timestamp>.json --save
@@ -77,10 +79,12 @@ The defaults are benchmarked; these are for experiments.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ZEUS_MODEL` / `ZEUS_CHEAP_MODEL` | `sonnet` / `haiku` | Main and cheap model. |
-| `ZEUS_MODEL_<ROLE>` | per role | Model for one role: `CONTEXT`, `HUNTER`, `SPECIALIST`, `FOLLOWUP`, `JUDGE`, `TRIAGE`. `SPECIALIST` defaults to `auto` (Haiku while the prompt fits its cheap tier, else Sonnet). |
+| `ZEUS_MODEL_<ROLE>` | per role | Model for one role: `CONTEXT`, `HUNTER`, `SPECIALIST`, `FOLLOWUP`, `JUDGE`, `CHAIN`, `TRIAGE`, `POC`. `SPECIALIST` defaults to `auto` (Haiku while the prompt fits its cheap tier, else Sonnet). |
 | `ZEUS_EFFORT_<ROLE>` | `low` for `CONTEXT` and `FOLLOWUP` | Effort level for one role (`low` to `max`, empty for the CLI default). |
 | `ZEUS_PROMPT_CACHING` | off | `1` turns prompt caching back on. |
 | `ZEUS_TIMEOUT` | `900` | Seconds before one model call times out. |
+| `ZEUS_POC_RUNNER` | none | Prefix for the PoC test command, e.g. `nix shell nixpkgs#nodejs -c`, or `nix shell nixpkgs#rustup -c` for Anchor (honors the project's `rust-toolchain.toml`). |
+| `ZEUS_POC_TIMEOUT` | 600 (Anchor 2400) | Seconds one PoC test run may take. |
 
 Every run ends with a token usage report, split by model and by role.
 
