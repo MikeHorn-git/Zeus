@@ -107,4 +107,5 @@ TBD
 ## Credits
 
 - [0xAsen](https://0xasen.xyz/writing)
+- [Exploit-Garbage/Plug](https://github.com/Exploit-Garbage/Plumb)
 - [SamarthShykla17](https://github.com/SamarthShukla17/hound)
